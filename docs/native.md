@@ -34,6 +34,10 @@ Everything else (transcripts, notes, exports) is the same code as the web app.
   Android recording stops by itself, open the phone's Settings, find Longhand under Apps, then Battery, and
   choose "Unrestricted".
 - **Google Docs export** is only in the web version. On a phone, export as Word and open it in Google Docs.
+- **Exports in the phone apps open the share sheet** rather than saving straight to a folder, because that is
+  where "Save to Files", Drive and Mail live on both systems. The file is written into the app's cache folder
+  first and the next export clears it, so the copy the person keeps is the one they chose in the sheet. This
+  path has been tested against stand-ins for the two plugins, never on a real phone.
 
 ## What it costs
 

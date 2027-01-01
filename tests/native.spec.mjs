@@ -429,6 +429,93 @@ async function scenarioErrors(browser, base, aac) {
   await context.close();
 }
 
+// ---------------------------------------------------------------- exports from inside the phone apps
+
+/**
+ * Inside the apps there is no download manager and no navigator.share, so saveBlob() has to write the file
+ * with the Filesystem plugin and offer it with Share. The plugins here are stand-ins that keep every call,
+ * and reassemble the chunks so the bytes that reached "disk" can be compared with the bytes that went in.
+ */
+function fakeExportBridge() {
+  const calls = [];
+  let chunks = [];
+  globalThis.__exportCalls = calls;
+  const Filesystem = {
+    rmdir: async (o) => { calls.push(['rmdir', o.path]); },
+    mkdir: async (o) => { calls.push(['mkdir', o.path]); },
+    writeFile: async (o) => { calls.push(['writeFile', o.path, o.directory]); chunks = [o.data]; },
+    appendFile: async (o) => { calls.push(['appendFile', o.path, o.directory]); chunks.push(o.data); },
+    getUri: async (o) => { calls.push(['getUri', o.path]); return { uri: 'file:///CACHE/' + o.path }; },
+  };
+  const Share = {
+    share: async (o) => {
+      calls.push(['share', JSON.stringify(o.files)]);
+      const mode = globalThis.__shareMode;
+      if (mode === 'cancel') throw Object.assign(new Error('Share canceled'), { code: 'UNIMPLEMENTED' });
+      if (mode === 'fail') throw new Error('no activity found to handle the intent');
+      return {};
+    },
+  };
+  globalThis.__joinChunks = () => chunks.join('');
+  globalThis.Capacitor = { isNativePlatform: () => true, Plugins: { Filesystem, Share } };
+}
+
+async function scenarioExport(browser, base) {
+  const context = await browser.newContext();
+  await context.addInitScript(fakeExportBridge);
+  await context.route('**/__native_test.html', (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>native test</title>' }));
+  const page = await context.newPage();
+  page.on('pageerror', (err) => console.log(`# [export] page error: ${err.message}`));
+  await page.goto(`${base}/__native_test.html`);
+
+  const out = await page.evaluate(async () => {
+    const { saveBlob } = await import('/js/export/save.js');
+    // Four megabytes, so the writer has to append as well as write. The pattern makes a silent truncation or
+    // a chunk written out of order impossible to miss.
+    const size = 4 * 1024 * 1024;
+    const bytes = new Uint8Array(size);
+    for (let i = 0; i < size; i++) bytes[i] = (i * 31 + (i >> 11)) & 0xff;
+    const sum = (u8) => { let a = 0; for (let i = 0; i < u8.length; i++) a = (a * 33 + u8[i]) >>> 0; return a; };
+    const blob = new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+
+    const result = await saveBlob(blob, 'Sermon.docx');
+    const written = Uint8Array.from(atob(globalThis.__joinChunks()), (c) => c.charCodeAt(0));
+
+    globalThis.__shareMode = 'cancel';
+    const cancelled = await saveBlob(new Blob(['x']), 'Small.txt');
+
+    globalThis.__shareMode = 'fail';
+    let threw = '';
+    try { await saveBlob(new Blob(['x']), 'Small.txt'); } catch (err) { threw = err.message; }
+
+    return {
+      result, cancelled, threw,
+      calls: globalThis.__exportCalls,
+      inSize: size, outSize: written.length, inSum: sum(bytes), outSum: sum(written),
+      anchorLinks: document.querySelectorAll('a[download]').length,
+    };
+  });
+
+  const first = out.calls.filter((c) => c[0] === 'writeFile');
+  const appends = out.calls.filter((c) => c[0] === 'appendFile');
+  check('export: inside the app the file is written by the Filesystem plugin, not a download link',
+    first.length === 3 && out.anchorLinks === 0, `${first.length} writeFile, ${out.anchorLinks} download links`);
+  check('export: a large file is written in chunks rather than as one huge base64 string',
+    appends.length >= 1 && first[0][1] === 'exports/Sermon.docx' && first[0][2] === 'CACHE',
+    `${appends.length} appends, path ${first[0] && first[0][1]}`);
+  check('export: every byte arrives on disk, in order', out.outSize === out.inSize && out.outSum === out.inSum,
+    `in ${out.inSize}/${out.inSum}, out ${out.outSize}/${out.outSum}`);
+  check('export: the stale folder from the last export is cleared first',
+    out.calls[0][0] === 'rmdir' && out.calls[0][1] === 'exports', JSON.stringify(out.calls[0]));
+  check('export: the written file is handed to the share sheet and reported as shared',
+    out.result === 'shared' && out.calls.some((c) => c[0] === 'share' && c[1].includes('file:///CACHE/exports/Sermon.docx')),
+    `${out.result}, ${JSON.stringify(out.calls.filter((c) => c[0] === 'share')[0])}`);
+  check('export: closing the share sheet is a normal choice, not an error', out.cancelled === 'cancelled', out.cancelled);
+  check('export: a share that genuinely fails is reported', /no activity found/.test(out.threw), out.threw);
+
+  await context.close();
+}
+
 // ---------------------------------------------------------------- structural checks of the native project
 
 function structural() {
@@ -518,6 +605,17 @@ function structural() {
   const webRec = read('www/js/recorder/native-recorder.js');
   check('native-recorder.js has no bare imports (nothing from @capacitor), so the web build stays bundler-free',
     !/from\s+['"]@/.test(webRec) && !/import\(\s*['"]@/.test(webRec) && [...webRec.matchAll(/from\s+'([^']+)'/g)].every((m) => m[1].startsWith('../core/')));
+  const save = read('www/js/export/save.js');
+  check('save.js has no bare imports either, and reaches the phone plugins through globalThis.Capacitor',
+    !/from\s+['"]@/.test(save) && !/import\(\s*['"]@/.test(save) && /globalThis\.Capacitor\?\.Plugins/.test(save));
+  const deps = JSON.parse(read('package.json'));
+  check('the Filesystem and Share plugins are pinned on Capacitor 8, like every other dependency',
+    /^8\./.test(deps.dependencies['@capacitor/filesystem'] || '') && /^8\./.test(deps.dependencies['@capacitor/share'] || ''),
+    `${deps.dependencies['@capacitor/filesystem']}, ${deps.dependencies['@capacitor/share']}`);
+  const capSettings = read('android/capacitor.settings.gradle');
+  check('both native projects are wired up for them (npx cap sync was run and its output committed)',
+    spm.includes('CapacitorFilesystem') && spm.includes('CapacitorShare')
+    && capSettings.includes('capacitor-filesystem') && capSettings.includes('capacitor-share'));
 }
 
 // ---------------------------------------------------------------- main
@@ -530,7 +628,7 @@ const { server, port } = await startServer(0);
 const base = `http://127.0.0.1:${port}`;
 const browser = await chromium.launch();
 try {
-  for (const [name, fn] of [['live', scenarioLive], ['killed', scenarioKilled], ['reload', scenarioReload], ['errors', scenarioErrors]]) {
+  for (const [name, fn] of [['live', scenarioLive], ['killed', scenarioKilled], ['reload', scenarioReload], ['errors', scenarioErrors], ['export', scenarioExport]]) {
     try { await fn(browser, base, aac); } catch (err) { check(`scenario "${name}" ran to the end`, false, err.stack || err.message); }
   }
 } finally {

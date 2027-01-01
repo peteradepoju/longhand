@@ -280,8 +280,12 @@ export async function exportFile(recId, format /* 'docx'|'pdf'|'md'|'txt' */, op
 export async function exportAudio(recId, { onProgress } = {})   // { blob, filename }: one playable file. Single segment: the file itself.
    // Several segments: remux without re-encoding using vendor/mediabunny (WebM for Opus, MP4 for AAC); if that fails,
    // a .zip of the segment files (vendor/fflate) named part-001_<clock>.<ext>.
-export async function saveBlob(blob, filename)   // showSaveFilePicker on desktop Chromium; navigator.share({files}) on phones
-                                                 // when canShare; otherwise an <a download> object URL. Resolves 'saved'|'shared'|'cancelled'.
+export async function saveBlob(blob, filename)   // In the phone apps: @capacitor/filesystem writes the file into the
+                                                 // CACHE folder under exports/, 3 MB of base64 at a time, then @capacitor/share
+                                                 // offers it. Both are reached through globalThis.Capacitor.Plugins, never a bare
+                                                 // import. Otherwise showSaveFilePicker on desktop Chromium; navigator.share({files})
+                                                 // in phone browsers when canShare; else an <a download> object URL.
+                                                 // Resolves 'saved'|'shared'|'cancelled'.
 export async function copyFormatted(recId, opts)  // ClipboardItem with text/html and text/plain; throws UserError if unsupported
 export function googleDocsAvailable()             // true when settings.googleClientId is set, online, and not isNative()
 export async function exportToGoogleDocs(recId, opts)   // { url }. Must be called from a click handler.
