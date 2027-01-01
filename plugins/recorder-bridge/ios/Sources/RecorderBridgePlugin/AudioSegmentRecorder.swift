@@ -25,32 +25,60 @@ protocol AudioSegmentRecorderDelegate: AnyObject {
 /// recording carries on, and a crash costs at most the file being written. The files are ADTS AAC (".aac"), which
 /// has no header to finalise, so even a file cut off by a crash still plays.
 ///
-/// Everything that touches the recorder runs on one serial queue. A pause or an interruption always closes the
-/// current file and a resume opens a new one, so the audio inside one file is continuous and a position in the
-/// file maps to the wall clock by simple addition.
-final class AudioSegmentRecorder: NSObject, AVAudioRecorderDelegate {
+/// Why an engine and not AVAudioRecorder. AVAudioRecorder opens the microphone and writes the file as one unit,
+/// so the only way to stop writing is to let the microphone go, and then nothing is left to listen with: the
+/// recorder cannot tell when speech comes back, and iOS stops reporting loudness in the background anyway.
+/// Tapping AVAudioEngine gives the audio itself, so the microphone can stay open for the whole recording while
+/// the encoder is fed only while someone is speaking. That is what lets an all-day recording skip the quiet
+/// hours. A skipped stretch ends one file and the next begins when speech returns, so it reaches the web layer
+/// as a gap between two files.
+///
+/// Everything that touches the recorder runs on one serial queue; the microphone tap hands its audio to that
+/// queue rather than doing work on the audio thread.
+final class AudioSegmentRecorder: NSObject {
     weak var delegate: AudioSegmentRecorderDelegate?
 
     private let queue = DispatchQueue(label: "app.longhand.recorder")
     private var index: SegmentIndex?
     private var state: RecorderState = .idle
 
-    private var recorder: AVAudioRecorder?
+    private let engine = AVAudioEngine()
+    private var resampler: AVAudioConverter?
+    private var encoder: PcmAacEncoder?
+    private var pcmFormat: AVAudioFormat?
+    private var tapped = false
+
+    private var handle: FileHandle?
     private var currentFile: String?
     private var currentStartWall: Double = 0
+    private var currentFrames: Int64 = 0
     private var lastAliveWall: Double = 0
     private var startedAt: Double = 0
 
     private var bitrate = 24000
     private var segmentSeconds: Double = 300
-    private var useBitrateKey = true
+    private var skipSilence = false
 
-    private var rotateTimer: DispatchSourceTimer?
-    private var levelTimer: DispatchSourceTimer?
+    private var healthTimer: DispatchSourceTimer?
     private var inBackground = false
-    private var deadTicks = 0
     private var restartTimes: [Double] = []
     private var observers: [NSObjectProtocol] = []
+
+    // Voice detection, matching the browser's worklet and the Android side.
+    private static let minThreshold = 0.008
+    private static let noiseRatio = 3.0
+    private static let noiseCap = 0.02
+    private static let hangoverMs: Double = 300
+    /// Shorter gaps are part of natural speech. The browser uses the same three seconds.
+    private static let silenceMs: Double = 3000
+    /// Kept ahead of the encoder so the first word after a silence is not clipped.
+    private static let prerollMs: Double = 400
+
+    private var noiseFloor = AudioSegmentRecorder.minThreshold
+    private var hangoverUntil: Double = 0
+    private var quietSince: Double = 0
+    private var preroll: [AVAudioPCMBuffer] = []
+    private var lastLevelSent: Double = 0
 
     override init() {
         super.init()
@@ -60,13 +88,13 @@ final class AudioSegmentRecorder: NSObject, AVAudioRecorderDelegate {
 
     deinit {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
-        rotateTimer?.cancel()
-        levelTimer?.cancel()
+        healthTimer?.cancel()
     }
 
     // MARK: - Public API (safe to call from any thread)
 
-    func start(bitrate: Int, segmentSeconds: Double, completion: @escaping (Result<Double, RecorderFailure>) -> Void) {
+    func start(bitrate: Int, segmentSeconds: Double, skipSilence: Bool,
+               completion: @escaping (Result<Double, RecorderFailure>) -> Void) {
         queue.async {
             guard self.state == .idle else {
                 completion(.failure(RecorderFailure(code: "ALREADY_RECORDING", message: "A recording is already running.")))
@@ -76,11 +104,12 @@ final class AudioSegmentRecorder: NSObject, AVAudioRecorderDelegate {
             self.bitrate = min(max(bitrate, 8000), 64000)
             // Never rotate faster than every 10 seconds: each rotation costs a few milliseconds of audio.
             self.segmentSeconds = max(segmentSeconds, 10)
-            self.useBitrateKey = true
+            self.skipSilence = skipSilence
             self.restartTimes = []
+            self.resetDetector()
             do {
                 try self.activateSession()
-                try self.beginSegment()
+                try self.startEngine()
             } catch let failure as RecorderFailure {
                 completion(.failure(failure))
                 return
@@ -91,8 +120,9 @@ final class AudioSegmentRecorder: NSObject, AVAudioRecorderDelegate {
                 return
             }
             self.state = .recording
-            self.startedAt = self.currentStartWall
-            self.startTimers()
+            self.startedAt = AudioSegmentRecorder.nowMs()
+            self.lastAliveWall = self.startedAt
+            self.startHealthTimer()
             completion(.success(self.startedAt))
         }
     }
@@ -100,8 +130,9 @@ final class AudioSegmentRecorder: NSObject, AVAudioRecorderDelegate {
     func pause(completion: @escaping () -> Void) {
         queue.async {
             if self.state == .recording {
+                self.stopEngine()
                 self.closeSegment()
-                self.stopTimers()
+                self.stopHealthTimer()
                 self.state = .paused
             }
             completion()
@@ -120,7 +151,7 @@ final class AudioSegmentRecorder: NSObject, AVAudioRecorderDelegate {
                 let wasInterrupted = self.state == .interrupted
                 do {
                     try self.activateSession()
-                    try self.beginSegment()
+                    try self.startEngine()
                 } catch {
                     completion(RecorderFailure(
                         code: "MIC_BUSY",
@@ -128,7 +159,7 @@ final class AudioSegmentRecorder: NSObject, AVAudioRecorderDelegate {
                     return
                 }
                 self.state = .recording
-                self.startTimers()
+                self.startHealthTimer()
                 if wasInterrupted { self.delegate?.segmentRecorderDidResume() }
                 completion(nil)
             }
@@ -137,8 +168,9 @@ final class AudioSegmentRecorder: NSObject, AVAudioRecorderDelegate {
 
     func stop(completion: @escaping () -> Void) {
         queue.async {
+            self.stopEngine()
             self.closeSegment()
-            self.stopTimers()
+            self.stopHealthTimer()
             if self.state != .idle {
                 self.state = .idle
                 // Hand the audio hardware back so other apps (music, calls) return to normal.
@@ -232,115 +264,242 @@ final class AudioSegmentRecorder: NSObject, AVAudioRecorderDelegate {
         }
     }
 
+    // MARK: - Engine
+
+    /// Opens the microphone and gets the converters ready. No file is opened until there is audio to put in one.
+    private func startEngine() throws {
+        stopEngine()
+
+        let input = engine.inputNode
+        let inputFormat = input.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            throw RecorderFailure(code: "MIC_BUSY", message: "The microphone is not available. Another app or a phone call may be using it.")
+        }
+        guard let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: PcmAacEncoder.sampleRate, channels: 1, interleaved: false),
+              let down = AVAudioConverter(from: inputFormat, to: mono),
+              let aac = PcmAacEncoder(bitrate: bitrate, pcmFormat: mono) else {
+            throw RecorderFailure(code: "RECORDER_FAILED", message: "Recording could not start on this phone.")
+        }
+        pcmFormat = mono
+        resampler = down
+        encoder = aac
+
+        input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
+            guard let self = self else { return }
+            // Copy, because the tap's buffer is reused as soon as this returns. The work itself happens on the
+            // recorder's queue, never on the audio thread.
+            guard let copy = AudioSegmentRecorder.copy(buffer) else { return }
+            self.queue.async { self.take(copy) }
+        }
+        tapped = true
+
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            stopEngine()
+            throw RecorderFailure(code: "MIC_BUSY", message: "The microphone could not be started. Another app or a phone call may be using it.")
+        }
+        lastAliveWall = AudioSegmentRecorder.nowMs()
+    }
+
+    private func stopEngine() {
+        if tapped {
+            engine.inputNode.removeTap(onBus: 0)
+            tapped = false
+        }
+        if engine.isRunning { engine.stop() }
+        resampler = nil
+        encoder = nil
+        preroll.removeAll()
+    }
+
+    private static func copy(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let out = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return nil }
+        out.frameLength = buffer.frameLength
+        let channels = Int(buffer.format.channelCount)
+        let frames = Int(buffer.frameLength)
+        if let from = buffer.floatChannelData, let to = out.floatChannelData {
+            for c in 0..<channels { to[c].update(from: from[c], count: frames) }
+        } else if let from = buffer.int16ChannelData, let to = out.int16ChannelData {
+            for c in 0..<channels { to[c].update(from: from[c], count: frames) }
+        } else {
+            return nil
+        }
+        return out
+    }
+
+    // MARK: - One buffer of microphone audio
+
+    private func take(_ raw: AVAudioPCMBuffer) {
+        guard state == .recording, let resampler = resampler, let mono = pcmFormat else { return }
+        lastAliveWall = AudioSegmentRecorder.nowMs()
+
+        let ratio = mono.sampleRate / raw.format.sampleRate
+        let capacity = AVAudioFrameCount(Double(raw.frameLength) * ratio) + 1024
+        guard let converted = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: capacity) else { return }
+
+        var error: NSError?
+        var used = false
+        let status = resampler.convert(to: converted, error: &error) { _, outStatus in
+            if used {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            used = true
+            outStatus.pointee = .haveData
+            return raw
+        }
+        guard status != .error, converted.frameLength > 0 else { return }
+
+        let now = AudioSegmentRecorder.nowMs()
+        let rms = AudioSegmentRecorder.rms(of: converted)
+        track(rms, now)
+        report(rms, now)
+
+        if !skipSilence {
+            if handle == nil && !openSegment(at: now) { return }
+            write(converted)
+        } else if speaking(now) {
+            if handle == nil {
+                // Hand over the moments just before speech was noticed, so no word starts clipped.
+                let lead = preroll.reduce(0.0) { $0 + Double($1.frameLength) / PcmAacEncoder.sampleRate * 1000 }
+                if !openSegment(at: now - lead) { return }
+                for old in preroll { write(old) }
+                preroll.removeAll()
+            }
+            write(converted)
+        } else {
+            if handle != nil { closeSegment() }
+            remember(converted)
+        }
+
+        if handle != nil, currentAudioMs() >= segmentSeconds * 1000 {
+            closeSegment()
+            _ = openSegment(at: AudioSegmentRecorder.nowMs())
+        }
+    }
+
+    private static func rms(of buffer: AVAudioPCMBuffer) -> Double {
+        guard let data = buffer.floatChannelData else { return 0 }
+        let frames = Int(buffer.frameLength)
+        guard frames > 0 else { return 0 }
+        var sum = 0.0
+        let channel = data[0]
+        for i in 0..<frames {
+            let v = Double(channel[i])
+            sum += v * v
+        }
+        return (sum / Double(frames)).squareRoot()
+    }
+
+    /// Follows the room's own noise and decides whether this buffer is speech.
+    private func track(_ rms: Double, _ now: Double) {
+        noiseFloor = rms < noiseFloor ? rms : min(AudioSegmentRecorder.noiseCap, noiseFloor * 0.99 + rms * 0.01)
+        let threshold = max(noiseFloor * AudioSegmentRecorder.noiseRatio, AudioSegmentRecorder.minThreshold)
+        if rms >= threshold {
+            hangoverUntil = now + AudioSegmentRecorder.hangoverMs
+            quietSince = 0
+        } else if now >= hangoverUntil && quietSince == 0 {
+            quietSince = now
+        }
+    }
+
+    /// False only once the room has been quiet for longer than a pause between sentences.
+    private func speaking(_ now: Double) -> Bool {
+        return quietSince == 0 || now - quietSince < AudioSegmentRecorder.silenceMs
+    }
+
+    private func resetDetector() {
+        noiseFloor = AudioSegmentRecorder.minThreshold
+        hangoverUntil = 0
+        quietSince = 0
+        preroll.removeAll()
+    }
+
+    /// The meter needs five updates a second, but only while someone can see it. With the screen locked there
+    /// is nothing to show, and over a twenty hour day the saved messages matter for the battery.
+    private func report(_ rms: Double, _ now: Double) {
+        let every: Double = inBackground ? 1000 : 200
+        guard now - lastLevelSent >= every else { return }
+        lastLevelSent = now
+        delegate?.segmentRecorder(level: min(max(rms, 0), 1))
+    }
+
+    private func remember(_ buffer: AVAudioPCMBuffer) {
+        preroll.append(buffer)
+        var held = preroll.reduce(0.0) { $0 + Double($1.frameLength) / PcmAacEncoder.sampleRate * 1000 }
+        while held > AudioSegmentRecorder.prerollMs, preroll.count > 1 {
+            held -= Double(preroll.removeFirst().frameLength) / PcmAacEncoder.sampleRate * 1000
+        }
+    }
+
     // MARK: - Segments
 
-    /// Creates the next file and gets the encoder ready, without starting it.
-    private func prepareRecorder() throws -> (AVAudioRecorder, String) {
-        let folder = try requireIndex().folder
-        let name = "seg-\(Int64(AudioSegmentRecorder.nowMs())).aac"
+    private func currentAudioMs() -> Double {
+        return Double(currentFrames) / PcmAacEncoder.sampleRate * 1000
+    }
+
+    private func openSegment(at startWall: Double) -> Bool {
+        guard let folder = try? requireIndex().folder else { return false }
+        let name = "seg-\(Int64(startWall)).aac"
         let url = folder.appendingPathComponent(name)
-        var settings: [String: Any] = [
-            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-            AVSampleRateKey: 16000.0,
-            AVNumberOfChannelsKey: 1,
-            AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue
-        ]
-        if useBitrateKey { settings[AVEncoderBitRateKey] = bitrate }
-
-        if let made = try? AVAudioRecorder(url: url, settings: settings) {
-            made.isMeteringEnabled = true
-            if made.prepareToRecord() { return (made, name) }
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        guard let opened = try? FileHandle(forWritingTo: url) else {
+            failed(reason: "Recording could not be saved. The phone may be out of storage.")
+            return false
         }
-        try? FileManager.default.removeItem(at: url)
-        if useBitrateKey {
-            // The AAC encoder only accepts certain bit rates at 16 kHz and the list differs between devices.
-            // Rather than fail, let the encoder pick its own rate.
-            useBitrateKey = false
-            return try prepareRecorder()
-        }
-        throw RecorderFailure(
-            code: "RECORDER_FAILED",
-            message: "Recording could not start. The phone may be out of storage, or another app is using the microphone.")
+        handle = opened
+        currentFile = name
+        currentStartWall = startWall
+        currentFrames = 0
+        if let index = try? requireIndex() { index.markOpen(file: name, startWall: startWall) }
+        return true
     }
 
-    private func discard(_ prepared: (AVAudioRecorder, String)) {
-        prepared.0.delegate = nil
-        prepared.0.stop()
-        if let folder = index?.folder {
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(prepared.1))
+    private func write(_ buffer: AVAudioPCMBuffer) {
+        guard let encoder = encoder, let handle = handle else { return }
+        let data = encoder.encode(buffer)
+        currentFrames += Int64(buffer.frameLength)
+        guard !data.isEmpty else { return }
+        do {
+            try handle.write(contentsOf: data)
+        } catch {
+            failed(reason: "Recording could not be saved. The phone may be out of storage.")
         }
-    }
-
-    private func beginSegment(prepared: (AVAudioRecorder, String)? = nil) throws {
-        let pair: (AVAudioRecorder, String)
-        if let prepared = prepared {
-            pair = prepared
-        } else {
-            pair = try prepareRecorder()
-        }
-        guard pair.0.record() else {
-            discard(pair)
-            throw RecorderFailure(
-                code: "MIC_BUSY",
-                message: "The microphone could not be started. Another app or a phone call may be using it.")
-        }
-        pair.0.delegate = self
-        recorder = pair.0
-        currentFile = pair.1
-        currentStartWall = AudioSegmentRecorder.nowMs()
-        lastAliveWall = currentStartWall
-        deadTicks = 0
-        try requireIndex().markOpen(file: pair.1, startWall: currentStartWall)
     }
 
     /// Finishes the file being written and tells the web layer about it. Does nothing when no file is open.
-    private func closeSegment(truncated: Bool = false, recorderIsDead: Bool = false) {
-        guard let rec = recorder, let file = currentFile else { return }
-        let wasRecording = !recorderIsDead && rec.isRecording
-        // currentTime reads 0 once the recorder has stopped, so it has to be read first.
-        let recordedMs = recorderIsDead ? 0 : rec.currentTime * 1000
-        let now = AudioSegmentRecorder.nowMs()
-
-        rec.delegate = nil   // this stop is ours; the delegate is only for stops we did not ask for
-        if !recorderIsDead { rec.stop() }
-        recorder = nil
+    private func closeSegment(truncated: Bool = false) {
+        guard let file = currentFile, let open = handle else { return }
+        try? open.close()
+        handle = nil
         currentFile = nil
+        // Less than one AAC packet of audio can still be inside the converter. It belongs to the file just
+        // closed, not to the next one, and a twentieth of a second is not worth carrying across.
+        encoder?.reset()
 
-        // When the system had already paused the recorder (an interruption), "now" is later than the last audio.
-        // The level timer notes the last moment the recorder was seen running, and that is the honest end time.
-        let endWall = wasRecording ? now : max(lastAliveWall, currentStartWall)
-        let span = endWall - currentStartWall
-        let audioMs = (recordedMs >= 100 && recordedMs <= span + 2000) ? recordedMs : span
-
+        let audioMs = currentAudioMs()
+        let endWall = max(currentStartWall + audioMs, lastAliveWall)
+        currentFrames = 0
         guard let entry = index?.close(file: file, endWall: endWall, audioMs: audioMs, truncated: truncated) else { return }
         delegate?.segmentRecorder(didClose: payload(entry))
     }
 
-    /// Regular rotation. The next encoder is prepared before the current one stops, so the join between two
-    /// files loses only a few milliseconds.
-    private func rotate() {
-        guard state == .recording else { return }
-        let prepared = try? prepareRecorder()
-        closeSegment()
-        do {
-            try beginSegment(prepared: prepared)
-        } catch {
-            enterInterrupted(reason: "Recording stopped because the microphone could not be restarted. Open Longhand and tap Resume.")
-        }
-    }
-
-    /// Used when something went wrong with the current file: close it and carry on in a new one.
-    private func restartSegment(failureReason: String) {
+    /// Something went wrong with the microphone or the file. Try again, and give up if it keeps happening.
+    private func failed(reason: String) {
         guard state == .recording else { return }
         if tooManyRestarts() {
-            enterInterrupted(reason: failureReason)
+            enterInterrupted(reason: reason)
             return
         }
+        stopEngine()
         closeSegment()
         do {
-            try beginSegment()
+            try activateSession()
+            try startEngine()
         } catch {
-            enterInterrupted(reason: failureReason)
+            enterInterrupted(reason: reason)
         }
     }
 
@@ -355,8 +514,9 @@ final class AudioSegmentRecorder: NSObject, AVAudioRecorderDelegate {
     // MARK: - Interruptions
 
     private func enterInterrupted(reason: String) {
+        stopEngine()
         closeSegment()
-        stopTimers()
+        stopHealthTimer()
         state = .interrupted
         delegate?.segmentRecorder(interruptedBecause: reason)
     }
@@ -366,9 +526,9 @@ final class AudioSegmentRecorder: NSObject, AVAudioRecorderDelegate {
         guard state == .interrupted else { return }
         do {
             try activateSession()
-            try beginSegment()
+            try startEngine()
             state = .recording
-            startTimers()
+            startHealthTimer()
             delegate?.segmentRecorderDidResume()
         } catch {
             guard attempt < 3 else { return }
@@ -404,10 +564,10 @@ final class AudioSegmentRecorder: NSObject, AVAudioRecorderDelegate {
               let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
         switch reason {
         case .oldDeviceUnavailable, .newDeviceAvailable:
-            // A headset was unplugged or a Bluetooth microphone connected. Give the new input half a second to
-            // settle, then start a fresh file so every file comes from one input.
+            // A headset was unplugged or a Bluetooth microphone connected. The engine has to be rebuilt around
+            // the new input, and a fresh file keeps each file to one input.
             queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.restartSegment(failureReason: "The microphone changed and recording could not continue. Open Longhand and tap Resume.")
+                self?.failed(reason: "The microphone changed and recording could not continue. Open Longhand and tap Resume.")
             }
         default:
             break
@@ -417,13 +577,14 @@ final class AudioSegmentRecorder: NSObject, AVAudioRecorderDelegate {
     /// iOS restarted its audio system (rare). Every audio object we hold is now useless and must be rebuilt.
     private func handleMediaServicesReset() {
         let wasRecording = state == .recording
-        closeSegment(truncated: true, recorderIsDead: true)
+        stopEngine()
+        closeSegment(truncated: true)
         guard wasRecording else { return }
         do {
             try activateSession()
-            try beginSegment()
+            try startEngine()
         } catch {
-            stopTimers()
+            stopHealthTimer()
             state = .interrupted
             delegate?.segmentRecorder(interruptedBecause: "The phone restarted its audio system and recording could not continue. Open Longhand and tap Resume.")
         }
@@ -449,89 +610,40 @@ final class AudioSegmentRecorder: NSObject, AVAudioRecorderDelegate {
             self?.queue.async { self?.handleMediaServicesReset() }
         })
         observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
-            self?.queue.async { self?.setBackground(true) }
+            self?.queue.async { self?.inBackground = true }
         })
         observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { [weak self] _ in
-            self?.queue.async { self?.setBackground(false) }
+            self?.queue.async { self?.inBackground = false }
         })
         observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
             self?.queue.async { self?.appBecameActive() }
         })
     }
 
-    // MARK: - AVAudioRecorderDelegate (called by the system, not on our queue)
+    // MARK: - Health
 
-    func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
-        queue.async {
-            guard recorder === self.recorder else { return }
-            self.restartSegment(failureReason: "Recording stopped because of an audio error. The phone may be out of storage.")
-        }
+    /// The tap is the real heartbeat: while audio arrives, lastAliveWall moves. This only notices when it stops.
+    private func startHealthTimer() {
+        stopHealthTimer()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(500))
+        timer.setEventHandler { [weak self] in self?.healthTick() }
+        timer.resume()
+        healthTimer = timer
     }
 
-    func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
-        queue.async {
-            // We remove the delegate before our own stops, so arriving here means the system ended the file.
-            guard recorder === self.recorder else { return }
-            self.restartSegment(failureReason: "Recording stopped unexpectedly. The phone may be out of storage.")
-        }
+    private func stopHealthTimer() {
+        healthTimer?.cancel()
+        healthTimer = nil
     }
 
-    // MARK: - Timers
-
-    private func startTimers() {
-        stopTimers()
-
-        let rotate = DispatchSource.makeTimerSource(queue: queue)
-        rotate.schedule(deadline: .now() + segmentSeconds, repeating: segmentSeconds, leeway: .seconds(1))
-        rotate.setEventHandler { [weak self] in self?.rotate() }
-        rotate.resume()
-        rotateTimer = rotate
-
-        let level = DispatchSource.makeTimerSource(queue: queue)
-        level.setEventHandler { [weak self] in self?.levelTick() }
-        levelTimer = level
-        scheduleLevelTimer()
-        level.resume()
-    }
-
-    private func stopTimers() {
-        rotateTimer?.cancel()
-        rotateTimer = nil
-        levelTimer?.cancel()
-        levelTimer = nil
-    }
-
-    /// The meter needs five updates a second, but only while someone can see it. With the screen locked the
-    /// timer is only a health check, and once a second is kinder to the battery over a twenty hour day.
-    private func scheduleLevelTimer() {
-        let interval: Double = inBackground ? 1.0 : 0.2
-        levelTimer?.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(50))
-    }
-
-    private func setBackground(_ value: Bool) {
-        inBackground = value
-        scheduleLevelTimer()
-    }
-
-    private func levelTick() {
-        guard state == .recording, let rec = recorder else { return }
-        if rec.isRecording {
-            lastAliveWall = AudioSegmentRecorder.nowMs()
-            deadTicks = 0
-            guard !inBackground else { return }
-            rec.updateMeters()
-            // averagePower is in decibels relative to full scale (0 is the loudest, -160 is silence).
-            let rms = pow(10.0, Double(rec.averagePower(forChannel: 0)) / 20.0)
-            delegate?.segmentRecorder(level: min(max(rms, 0), 1))
-        } else {
-            // The recorder stopped without telling us. Give a real interruption two seconds to announce itself,
-            // then try to carry on in a new file.
-            deadTicks += 1
-            let limit = inBackground ? 2 : 10
-            if deadTicks >= limit {
-                deadTicks = 0
-                restartSegment(failureReason: "Recording stopped because the microphone became unavailable. Open Longhand and tap Resume.")
-            }
+    private func healthTick() {
+        guard state == .recording else { return }
+        let silentFor = AudioSegmentRecorder.nowMs() - lastAliveWall
+        // No audio at all for several seconds means the engine has stopped without telling us. A real
+        // interruption announces itself within two seconds, so this only catches the silent failures.
+        if silentFor > 6000 || !engine.isRunning {
+            failed(reason: "Recording stopped because the microphone became unavailable. Open Longhand and tap Resume.")
         }
     }
 }

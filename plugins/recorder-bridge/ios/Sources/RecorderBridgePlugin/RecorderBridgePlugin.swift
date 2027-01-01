@@ -33,6 +33,7 @@ public class RecorderBridgePlugin: CAPPlugin, CAPBridgedPlugin, AudioSegmentReco
     @objc func start(_ call: CAPPluginCall) {
         let bitrate = call.getInt("bitrate") ?? 24000
         let segmentSeconds = call.getDouble("segmentSeconds") ?? 300
+        let skipSilence = call.getBool("skipSilence") ?? false
 
         requestMicrophone { [weak self] granted in
             guard let self = self else { return }
@@ -42,7 +43,7 @@ public class RecorderBridgePlugin: CAPPlugin, CAPBridgedPlugin, AudioSegmentReco
                     "PERMISSION_DENIED")
                 return
             }
-            self.engine.start(bitrate: bitrate, segmentSeconds: segmentSeconds) { result in
+            self.engine.start(bitrate: bitrate, segmentSeconds: segmentSeconds, skipSilence: skipSilence) { result in
                 switch result {
                 case .success(let startedAt):
                     call.resolve(["startedAt": startedAt])

@@ -565,10 +565,14 @@ function structural() {
   let missing = has(swiftPlugin, ['@objc(RecorderBridgePlugin)', 'CAPPlugin, CAPBridgedPlugin', 'jsName = "RecorderBridge"', ...methods.map((m) => `CAPPluginMethod(name: "${m}"`), ...methods.map((m) => `@objc func ${m}(_ call: CAPPluginCall)`),
     '"segmentClosed"', '"interrupted"', '"resumed"', '"level"']);
   check('Swift plugin (structure only, NOT compiled): bridged plugin with all seven methods and four events', swiftPlugin.length > 2000 && missing.length === 0 && balanced(swiftPlugin), 'missing: ' + missing.join(', '));
-  missing = has(swiftEngine, ['AVAudioRecorder', 'kAudioFormatMPEG4AAC', 'AVSampleRateKey: 16000', 'AVNumberOfChannelsKey: 1', 'AVEncoderBitRateKey', '.aac', '.applicationSupportDirectory', '"Recordings"',
-    '.playAndRecord', '.mixWithOthers', '.defaultToSpeaker', 'makeTimerSource', 'averagePower', 'AVAudioSession.interruptionNotification', '.shouldResume',
-    'AVAudioSession.routeChangeNotification', 'AVAudioSession.mediaServicesWereResetNotification', 'audioRecorderEncodeErrorDidOccur', 'DispatchQueue(label:']);
-  check('Swift recorder (structure only, NOT compiled): AAC 16 kHz mono files, rotation timer, metering, session and interruption handling', swiftEngine.length > 8000 && missing.length === 0 && balanced(swiftEngine), 'missing: ' + missing.join(', '));
+  missing = has(swiftEngine, ['AVAudioEngine', 'installTap', 'removeTap', 'AVAudioConverter', 'PcmAacEncoder(bitrate:', 'skipSilence', 'preroll', 'silenceMs', '.aac', '.applicationSupportDirectory', '"Recordings"',
+    '.playAndRecord', '.mixWithOthers', '.defaultToSpeaker', 'makeTimerSource', 'AVAudioSession.interruptionNotification', '.shouldResume',
+    'AVAudioSession.routeChangeNotification', 'AVAudioSession.mediaServicesWereResetNotification', 'DispatchQueue(label:']);
+  check('Swift recorder (structure only, NOT compiled): engine tap into the encoder, silence skipped with a pre-roll, session and interruption handling', swiftEngine.length > 8000 && missing.length === 0 && balanced(swiftEngine), 'missing: ' + missing.join(', '));
+  const swiftEncoder = read('plugins/recorder-bridge/ios/Sources/RecorderBridgePlugin/PcmAacEncoder.swift');
+  missing = has(swiftEncoder, ['kAudioFormatMPEG4AAC', 'AVSampleRateKey', 'AVNumberOfChannelsKey: 1', 'AVEncoderBitRateKey', 'AVAudioCompressedBuffer', 'packetDescriptions', 'adtsHeader', 'func reset()']);
+  check('Swift encoder (structure only, NOT compiled): PCM converted to AAC and wrapped in ADTS frames by hand',
+    swiftEncoder.length > 2000 && missing.length === 0 && balanced(swiftEncoder), 'missing: ' + missing.join(', '));
   check('Swift segment index (structure only, NOT compiled): JSON index that survives a restart', swiftIndex.length > 2000 && has(swiftIndex, ['index.json', 'JSONEncoder', 'JSONDecoder', '.atomic', 'recoverLeftovers']).length === 0 && balanced(swiftIndex));
   // The Capacitor CLI registers the FIRST @objc(...) it finds in each Swift file as a plugin class.
   check('only the plugin class carries an @objc(Name) marker (the Capacitor CLI registers every one it finds)',
@@ -606,7 +610,7 @@ function structural() {
   const ignore = read('.gitignore');
   check('.gitignore keeps copied web assets, node_modules and build outputs out of git', has(ignore, ['node_modules/', 'ios/App/App/public', 'android/app/src/main/assets/public', 'android/app/build', 'ios/DerivedData']).length === 0);
   const doc = read('docs/native.md');
-  check('docs/native.md covers cost, steps, TestFlight and what has not been verified', doc.length > 4000 && has(doc, ['99', '25', 'TestFlight', 'public link', 'not been compiled']).length === 0, has(doc, ['99', '25', 'TestFlight', 'public link', 'not been compiled']).join(', '));
+  check('docs/native.md covers cost, steps, TestFlight and what has not been verified', doc.length > 4000 && has(doc, ['99', '25', 'TestFlight', 'public link', 'never run on a phone']).length === 0, has(doc, ['99', '25', 'TestFlight', 'public link', 'never run on a phone']).join(', '));
   const webRec = read('www/js/recorder/native-recorder.js');
   check('native-recorder.js has no bare imports (nothing from @capacitor), so the web build stays bundler-free',
     !/from\s+['"]@/.test(webRec) && !/import\(\s*['"]@/.test(webRec) && [...webRec.matchAll(/from\s+'([^']+)'/g)].every((m) => m[1].startsWith('../core/')));

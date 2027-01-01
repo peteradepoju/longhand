@@ -358,7 +358,7 @@ app id `app.longhand.recorder`. `npx cap add ios`, `npx cap add android`, `npx c
 machine. Local plugin `plugins/recorder-bridge` (JS name `RecorderBridge`):
 
 ```
-start({ bitrate, segmentSeconds }) -> { startedAt }
+start({ bitrate, segmentSeconds, skipSilence }) -> { startedAt }
 pause(), resume(), stop() -> { }
 getStatus() -> { state, elapsedMs }
 listSegments() -> { segments: [{ uri, startWall, endWall, audioMs, bytes, mime }] }   // finished files not yet collected
@@ -366,10 +366,17 @@ deleteSegment({ uri })
 events: 'segmentClosed' { uri, startWall, endWall, audioMs, bytes, mime }, 'interrupted' { reason }, 'resumed' {}, 'level' { rms }
 ```
 
-iOS: AVAudioRecorder, AAC-LC mono 16 kHz about 24 kbps ADTS `.aac` files in Application Support/Recordings, new
-file every `segmentSeconds`, AVAudioSession handling (interruption, route change, media services reset),
+Both platforms capture PCM and encode it themselves, rather than using the one-object recording APIs, because
+those release the microphone when they stop writing and then nothing is left to hear speech return. iOS:
+`AVAudioEngine` tap into `AVAudioConverter` (`PcmAacEncoder`), AAC-LC mono 16 kHz ADTS `.aac` files in
+Application Support/Recordings, AVAudioSession handling (interruption, route change, media services reset),
 `UIBackgroundModes: audio`, `NSMicrophoneUsageDescription`. Android: foreground service of type `microphone`,
-MediaRecorder AAC ADTS 16 kHz 24 kbps into `getFilesDir()`, notification, permissions. The JS side
+`AudioRecord` into `MediaCodec` (`PcmAacRecorder`), same AAC ADTS files into `getFilesDir()`, notification,
+permissions. With `skipSilence` the encoder is fed only while someone is speaking: a quiet stretch longer than
+three seconds ends the open file, and the next file begins when speech returns, with 400 ms of pre-roll so no
+word starts clipped. A skipped stretch therefore reaches the web layer as a gap between two segments, where the
+browser would show it as a second entry in one segment's timeline. Either way `audioMs` is the audio in the
+file, never its wall-clock span. The JS side
 (`www/js/recorder/native-recorder.js`, owned by the Recorder module but written by the Native module builder)
 fetches each closed file with `fetch(Capacitor.convertFileSrc(uri))`, stores it with `putSegment`, then calls
 `deleteSegment`. GitHub Actions: simulator compile check on macOS, TestFlight lane with fastlane, Android APK build.

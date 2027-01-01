@@ -24,9 +24,11 @@ Everything else (transcripts, notes, exports) is the same code as the web app.
 
 - **Size.** The phones record a format called AAC. Expect about 7 MB per hour on the Smallest and Balanced
   settings and about 11 MB per hour on Clearer. A 20 hour day is roughly 150 to 220 MB.
-- **Silence is not skipped on phones yet.** The web version can leave out long silences in all-day mode. The
-  phone apps keep every second. This is the main feature still missing from the phone apps, and the reason is
-  structural rather than an oversight. See "What silence skipping would take" below.
+- **Silence is skipped on phones too**, on the same setting as the web version: always, only in all-day mode,
+  or never. A quiet stretch longer than three seconds ends the file being written, and the next file starts
+  when speech returns. How much that saves depends on the room; a day with long quiet stretches can come down
+  to a fraction of the sizes above. This was only ever compiled, never run on a phone, so treat the first
+  all-day recording you make as the real test and check the length against the clock.
 - **Swiping the app away on an iPhone stops the recording.** Locking the phone or opening another app is fine.
   Force-quitting is not. What was recorded up to that moment is kept.
 - **Phone calls take the microphone.** Recording pauses for the length of the call and resumes afterwards.
@@ -40,34 +42,27 @@ Everything else (transcripts, notes, exports) is the same code as the web app.
   first and the next export clears it, so the copy the person keeps is the one they chose in the sheet. This
   path has been tested against stand-ins for the two plugins, never on a real phone.
 
-## What silence skipping would take
+## How silence skipping works on the phones
 
 On the web, the microphone feeds an audio graph that stays up for the whole recording, and the encoder is
 attached to it and detached from it as speech comes and goes. The graph keeps measuring the room while nothing
-is being written, so the recorder can hear the next word arrive, and a short ring buffer means the start of
-that word is not clipped.
+is being written, so the recorder can hear the next word arrive.
 
-The phone apps are built on `AVAudioRecorder` (iOS) and `MediaRecorder` (Android). Both are one object that
-opens the microphone and writes the file together, with no access to the audio itself, only a loudness
-reading. Three things follow, and together they rule out a small fix:
+The phone apps were built on `AVAudioRecorder` (iOS) and `MediaRecorder` (Android), which open the microphone
+and write the file as one unit. Stopping the writing meant losing the microphone, and with it any chance of
+noticing that speech had returned. On iOS the loudness reading is also skipped in the background, which is
+exactly when an all-day recording runs. So both now capture the audio themselves and encode it: an
+`AVAudioEngine` tap into `AVAudioConverter` on iOS, and `AudioRecord` into `MediaCodec` on Android. The
+microphone stays open for the whole recording and the encoder is fed only while someone is speaking.
 
-- Pausing either one closes the file and lets the microphone go. While paused, there is nothing left to
-  measure, so the recorder cannot tell when speech comes back. The existing `pause` and `resume` methods
-  therefore cannot be driven from JavaScript to do this.
-- Neither API hands over the audio, so there is no way to keep a ring buffer of the moment before speech was
-  detected. Anything built on them clips the start of the first word after a silence.
-- On iOS the loudness reading is skipped while the app is in the background (see `levelTick`), which is
-  exactly when an all-day recording runs. Silence would go unnoticed with the screen locked.
+The two apps agree on what counts as speech, and agree with the browser: a moment is speech when it is three
+times louder than the room's own noise, never below a fixed floor, and a gap has to last three seconds before
+it counts as silence rather than a pause between sentences. The last 400 milliseconds before speech is noticed
+are kept and written at the front of the new file, so no word begins clipped.
 
-Doing it properly means capturing at a lower level on both platforms: `AVAudioEngine` with a tap feeding
-`AVAudioConverter` on iOS, and `AudioRecord` feeding `MediaCodec` on Android. That is a rewrite of the part of
-each app that matters most, so it should be done with a real phone in the loop rather than blind. It would pay
-for itself twice over: the same change lets both apps write proper MP4 audio instead of the raw AAC streams
-they label `.m4a` today, which is the other unverified thing about the phone apps (they may be rejected by
-Groq and OpenAI as they stand).
+The files themselves did not change. They are still ADTS AAC, which carries its description in every frame, so
+nothing has to be finalised and a file cut off by a crash still plays.
 
-Android is the place to start, because a debug APK can be installed from any Actions run today, while an
-iPhone build needs the Apple Developer Program first.
 
 ## What it costs
 
@@ -95,10 +90,12 @@ Please read this part. It is the honest state of the work.
 
 **Not tested**
 
-- **The Swift code (iPhone) and the Kotlin code (Android) have not been compiled.** They were written on a
-  Linux machine, which cannot build iPhone or Android apps. The first run of the GitHub workflows is the
-  compile check. It is normal for a first compile to turn up a few small errors. They show in the run's log and
-  are quick for a developer to fix.
+- **The Swift code (iPhone) and the Kotlin code (Android) compile, and that is all that is known about them.**
+  They were written on a Linux machine, which cannot run either app; the GitHub workflows build both on every
+  push, so a compile error would show there. Compiling proves the code is well formed, not that it records
+  correctly. The part to watch hardest is silence skipping, because it decides when to stop and start writing:
+  if it misjudges a quiet room it could leave words out. Make one short all-day recording with speech and long
+  pauses before trusting it with anything that matters, and check the transcript for missing sentences.
 - Nothing has run on a real phone yet. Locked-screen recording, phone call interruptions, Bluetooth
   microphones, battery use over a full day, and the TestFlight upload all need a real device and a real Apple
   account to check.
