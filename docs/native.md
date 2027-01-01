@@ -25,7 +25,8 @@ Everything else (transcripts, notes, exports) is the same code as the web app.
 - **Size.** The phones record a format called AAC. Expect about 7 MB per hour on the Smallest and Balanced
   settings and about 11 MB per hour on Clearer. A 20 hour day is roughly 150 to 220 MB.
 - **Silence is not skipped on phones yet.** The web version can leave out long silences in all-day mode. The
-  phone apps keep every second. This is the main feature still missing from the phone apps.
+  phone apps keep every second. This is the main feature still missing from the phone apps, and the reason is
+  structural rather than an oversight. See "What silence skipping would take" below.
 - **Swiping the app away on an iPhone stops the recording.** Locking the phone or opening another app is fine.
   Force-quitting is not. What was recorded up to that moment is kept.
 - **Phone calls take the microphone.** Recording pauses for the length of the call and resumes afterwards.
@@ -38,6 +39,35 @@ Everything else (transcripts, notes, exports) is the same code as the web app.
   where "Save to Files", Drive and Mail live on both systems. The file is written into the app's cache folder
   first and the next export clears it, so the copy the person keeps is the one they chose in the sheet. This
   path has been tested against stand-ins for the two plugins, never on a real phone.
+
+## What silence skipping would take
+
+On the web, the microphone feeds an audio graph that stays up for the whole recording, and the encoder is
+attached to it and detached from it as speech comes and goes. The graph keeps measuring the room while nothing
+is being written, so the recorder can hear the next word arrive, and a short ring buffer means the start of
+that word is not clipped.
+
+The phone apps are built on `AVAudioRecorder` (iOS) and `MediaRecorder` (Android). Both are one object that
+opens the microphone and writes the file together, with no access to the audio itself, only a loudness
+reading. Three things follow, and together they rule out a small fix:
+
+- Pausing either one closes the file and lets the microphone go. While paused, there is nothing left to
+  measure, so the recorder cannot tell when speech comes back. The existing `pause` and `resume` methods
+  therefore cannot be driven from JavaScript to do this.
+- Neither API hands over the audio, so there is no way to keep a ring buffer of the moment before speech was
+  detected. Anything built on them clips the start of the first word after a silence.
+- On iOS the loudness reading is skipped while the app is in the background (see `levelTick`), which is
+  exactly when an all-day recording runs. Silence would go unnoticed with the screen locked.
+
+Doing it properly means capturing at a lower level on both platforms: `AVAudioEngine` with a tap feeding
+`AVAudioConverter` on iOS, and `AudioRecord` feeding `MediaCodec` on Android. That is a rewrite of the part of
+each app that matters most, so it should be done with a real phone in the loop rather than blind. It would pay
+for itself twice over: the same change lets both apps write proper MP4 audio instead of the raw AAC streams
+they label `.m4a` today, which is the other unverified thing about the phone apps (they may be rejected by
+Groq and OpenAI as they stand).
+
+Android is the place to start, because a debug APK can be installed from any Actions run today, while an
+iPhone build needs the Apple Developer Program first.
 
 ## What it costs
 
