@@ -62,13 +62,18 @@ function nativeBitrate() {
   return Math.min(32000, Math.max(16000, wanted));
 }
 
-function blankRecording({ title, kind, mode, createdAt, bitrate }) {
+/** Same rule as the browser: the setting decides, and 'allday' only applies to an all-day recording. */
+function wantsSkipSilence(mode) {
+  const setting = getSetting('skipSilence');
+  return setting === 'always' || (setting === 'allday' && mode === 'allday');
+}
+
+function blankRecording({ title, kind, mode, createdAt, bitrate, skipSilence }) {
   return {
     id: newId('rec'),
     title, kind, mode, createdAt, endedAt: null, status: 'recording',
     elapsedMs: 0, audioMs: 0, bytes: 0, mime: MIME, bitrate,
-    // The native recorders keep every second; skipping silence is a browser-only feature for now.
-    skipSilence: false,
+    skipSilence: !!skipSilence,
     segmentCount: 0, gaps: [], heartbeatAt: createdAt, source: 'native',
     transcript: { status: 'none', engine: null, provider: null, model: null, segmentsDone: 0, updatedAt: createdAt, error: null },
     notes: { status: 'none', backend: null, model: null, updatedAt: createdAt, error: null },
@@ -137,9 +142,10 @@ export class NativeRecorder extends Emitter {
       if (mode !== 'allday') mode = 'session';
       const now = Date.now();
       const bitrate = nativeBitrate();
+      const skipSilence = wantsSkipSilence(mode);
       const rec = blankRecording({
         title: String(title || '').trim() || `${KIND_LABEL[kind]}, ${formatClock(now)}`,
-        kind, mode, createdAt: now, bitrate,
+        kind, mode, createdAt: now, bitrate, skipSilence,
       });
       await putRecording(rec);
       recId = rec.id;
@@ -150,7 +156,9 @@ export class NativeRecorder extends Emitter {
       this.current = rec;
 
       const segmentSeconds = _test.segmentSeconds ?? Math.max(30, Math.round((Number(getSetting('segmentMinutes')) || 5) * 60));
-      await plugin.start({ bitrate, segmentSeconds });
+      // With skipSilence on, native stops writing during long quiet and starts a new file when speech
+      // returns, so a skipped stretch arrives as a gap between two segments rather than inside one.
+      await plugin.start({ bitrate, segmentSeconds, skipSilence });
 
       this._setState('recording');
       this._startTimer();

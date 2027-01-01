@@ -97,11 +97,16 @@ class SegmentStore private constructor(val folder: File) {
         save()
     }
 
-    /** Called when the recorder has finished a file. Returns null when the file was too small to keep. */
-    fun close(file: String, endWall: Long, truncated: Boolean = false): Entry? {
+    /**
+     * Called when the recorder has finished a file. Returns null when the file was too small to keep.
+     *
+     * encodedMs is the audio actually written. Pass it whenever it is known, because with silence skipping on
+     * a file covers more wall-clock time than it holds audio, and the difference is the whole point.
+     */
+    fun close(file: String, endWall: Long, truncated: Boolean = false, encodedMs: Long? = null): Entry? {
         val entry = entries.firstOrNull { it.file == file } ?: return null
         val bytes = fileFor(file).length()
-        val audioMs = endWall - entry.startWall
+        val audioMs = encodedMs ?: (endWall - entry.startWall)
         if (bytes < MINIMUM_BYTES || audioMs < 100) {
             remove(file)
             return null

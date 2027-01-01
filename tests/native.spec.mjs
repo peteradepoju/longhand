@@ -581,9 +581,14 @@ function structural() {
   missing = has(ktPlugin, ['@CapacitorPlugin', 'name = "RecorderBridge"', 'Manifest.permission.RECORD_AUDIO', 'Manifest.permission.POST_NOTIFICATIONS', 'requestPermissionForAliases', '@PermissionCallback',
     'startForegroundService', ...methods.map((m) => `fun ${m}(call: PluginCall)`), '"segmentClosed"', '"interrupted"', '"resumed"', '"level"']);
   check('Kotlin plugin (structure only, NOT compiled): permissions through Capacitor, all seven methods and the events', ktPlugin.length > 3000 && missing.length === 0 && balanced(ktPlugin), 'missing: ' + missing.join(', '));
-  missing = has(ktService, [': Service()', 'MediaRecorder.OutputFormat.AAC_ADTS', 'MediaRecorder.AudioEncoder.AAC', 'setAudioSamplingRate(16000)', 'setAudioChannels(1)', 'setAudioEncodingBitRate(bitrate)',
-    'FOREGROUND_SERVICE_TYPE_MICROPHONE', 'startForeground', 'PARTIAL_WAKE_LOCK', 'postDelayed', 'setOngoing(true)', 'addAction(0, "Stop"', 'NotificationChannel']);
-  check('Kotlin service (structure only, NOT compiled): microphone foreground service, AAC ADTS 16 kHz mono, rotation, notification with Stop, wake lock', ktService.length > 8000 && missing.length === 0 && balanced(ktService), 'missing: ' + missing.join(', '));
+  missing = has(ktService, [': Service()', 'PcmAacRecorder(bitrate, segmentMs, skipSilence, sink)', 'EXTRA_SKIP_SILENCE', 'openNextFile', 'closeFile', 'encodedMs = audioMs',
+    'FOREGROUND_SERVICE_TYPE_MICROPHONE', 'startForeground', 'PARTIAL_WAKE_LOCK', 'setOngoing(true)', 'addAction(0, "Stop"', 'NotificationChannel']);
+  check('Kotlin service (structure only, NOT compiled): microphone foreground service driving the capture thread, notification with Stop, wake lock', ktService.length > 8000 && missing.length === 0 && balanced(ktService), 'missing: ' + missing.join(', '));
+  const ktCapture = read(ktDir + 'PcmAacRecorder.kt');
+  missing = has(ktCapture, ['AudioRecord(', 'MediaRecorder.AudioSource.MIC', 'MediaCodec.createEncoderByType', 'MIMETYPE_AUDIO_AAC', 'AACObjectLC', 'SAMPLE_RATE = 16000',
+    'BUFFER_FLAG_CODEC_CONFIG', 'fillAdts', 'preroll', 'SILENCE_MS', 'skipSilence']);
+  check('Kotlin capture (structure only, NOT compiled): AudioRecord into MediaCodec, ADTS frames written by hand, silence skipped with a pre-roll',
+    ktCapture.length > 6000 && missing.length === 0 && balanced(ktCapture), 'missing: ' + missing.join(', '));
   check('Kotlin segment store (structure only, NOT compiled): JSON index in filesDir/recordings', ktStore.length > 2000 && has(ktStore, ['index.json', 'filesDir', '"recordings"', 'recoverLeftovers']).length === 0 && balanced(ktStore));
 
   const manifest = read('plugins/recorder-bridge/android/src/main/AndroidManifest.xml');

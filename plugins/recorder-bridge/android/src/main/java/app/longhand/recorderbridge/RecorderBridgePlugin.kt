@@ -94,6 +94,7 @@ class RecorderBridgePlugin : Plugin(), RecordingService.Listener {
     private fun launch(call: PluginCall) {
         val bitrate = call.getInt("bitrate", 24000) ?: 24000
         val segmentSeconds = call.getInt("segmentSeconds", 300) ?: 300
+        val skipSilence = call.getBoolean("skipSilence", false) ?: false
         main.post {
             val running = RecordingService.instance
             if (running != null && running.state != RecordingService.State.IDLE) {
@@ -105,6 +106,7 @@ class RecorderBridgePlugin : Plugin(), RecordingService.Listener {
                 .setAction(RecordingService.ACTION_START)
                 .putExtra(RecordingService.EXTRA_BITRATE, bitrate)
                 .putExtra(RecordingService.EXTRA_SEGMENT_SECONDS, segmentSeconds)
+                .putExtra(RecordingService.EXTRA_SKIP_SILENCE, skipSilence)
             try {
                 ContextCompat.startForegroundService(context, intent)
             } catch (e: Exception) {

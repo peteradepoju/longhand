@@ -10,7 +10,6 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.media.AudioRecordingConfiguration
-import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -19,7 +18,6 @@ import android.os.PowerManager
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
-import androidx.core.content.ContextCompat
 
 /**
  * Records speech for many hours as a chain of small, standalone AAC files, with the screen off.
@@ -32,6 +30,11 @@ import androidx.core.content.ContextCompat
  * recording carries on, and a crash costs at most the file being written. The files are ADTS AAC, which has no
  * header to finalise, so even a cut-off file still plays. A pause always closes the current file and a resume
  * opens a new one, so the audio inside one file is continuous.
+ *
+ * The microphone itself is handled by PcmAacRecorder, which reads PCM and encodes it, rather than by
+ * MediaRecorder. That is what makes skipping silence possible: the microphone stays open while the encoder is
+ * fed only when someone is speaking. A skipped silence simply ends one file and the next one begins when
+ * speech returns, so the gap shows up as a gap between two files.
  *
  * Everything here runs on the main thread.
  */
@@ -55,12 +58,13 @@ class RecordingService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var store: SegmentStore
 
-    private var recorder: MediaRecorder? = null
+    private var capture: PcmAacRecorder? = null
     private var recordingCallback: AudioManager.AudioRecordingCallback? = null
     private var currentFile: String? = null
     private var currentStartWall = 0L
     private var bitrate = 24000
     private var segmentMs = 300_000L
+    private var skipSilence = false
     private var wakeLock: PowerManager.WakeLock? = null
     private val restartTimes = ArrayList<Long>()
 
@@ -100,7 +104,7 @@ class RecordingService : Service() {
     }
 
     override fun onDestroy() {
-        closeSegment()
+        stopCapture()
         handler.removeCallbacksAndMessages(null)
         releaseWakeLock()
         state = State.IDLE
@@ -131,10 +135,11 @@ class RecordingService : Service() {
         bitrate = intent.getIntExtra(EXTRA_BITRATE, 24000).coerceIn(8000, 64000)
         // Never rotate faster than every 10 seconds: each rotation costs a few milliseconds of audio.
         segmentMs = intent.getIntExtra(EXTRA_SEGMENT_SECONDS, 300).coerceAtLeast(10) * 1000L
+        skipSilence = intent.getBooleanExtra(EXTRA_SKIP_SILENCE, false)
         restartTimes.clear()
         silenced = false
 
-        if (!beginSegment()) {
+        if (!startCapture()) {
             listener?.onStartFailed(
                 "MIC_BUSY",
                 "The microphone could not be started. Another app or a phone call may be using it."
@@ -143,10 +148,9 @@ class RecordingService : Service() {
             return
         }
         state = State.RECORDING
-        startedAt = currentStartWall
+        startedAt = System.currentTimeMillis()
         acquireWakeLock()
-        scheduleRotation()
-        scheduleLevels()
+        watchForSilencing()
         listener?.onStarted(startedAt)
     }
 
@@ -154,9 +158,8 @@ class RecordingService : Service() {
 
     fun pauseRecording() {
         if (state != State.RECORDING) return
-        closeSegment()
-        handler.removeCallbacks(rotateRunnable)
-        handler.removeCallbacks(levelRunnable)
+        stopCapture()
+        stopWatchingForSilencing()
         releaseWakeLock()
         state = State.PAUSED
         updateNotification()
@@ -170,20 +173,19 @@ class RecordingService : Service() {
             State.INTERRUPTED ->
                 // The recorder is still running but Android is feeding it silence. Nothing we do can take the
                 // microphone back; it returns by itself.
-                if (recorder != null) {
+                if (capture?.isRunning == true) {
                     return "The microphone is still in use by a call or another app. Recording carries on by itself when it is free."
                 }
             State.PAUSED -> Unit
         }
         val wasInterrupted = state == State.INTERRUPTED
-        if (!beginSegment()) {
+        if (!startCapture()) {
             return "The microphone could not be started. Another app or a phone call may be using it."
         }
         state = State.RECORDING
         silenced = false
         acquireWakeLock()
-        scheduleRotation()
-        scheduleLevels()
+        watchForSilencing()
         updateNotification()
         if (wasInterrupted) listener?.onResumed()
         return null
@@ -192,13 +194,14 @@ class RecordingService : Service() {
     /** notify is true when the stop did not come from the web layer, so the web layer has to be told. */
     fun stopRecording(notify: Boolean) {
         val wasActive = state != State.IDLE
-        closeSegment()
+        stopCapture()
+        stopWatchingForSilencing()
         state = State.IDLE
         if (wasActive && notify) listener?.onStopped()
         shutDown()
     }
 
-    fun refreshLevels() = scheduleLevels()
+    fun refreshLevels() { /* levels come from the capture thread; showLevels gates them */ }
 
     private fun shutDown() {
         handler.removeCallbacksAndMessages(null)
@@ -209,102 +212,80 @@ class RecordingService : Service() {
         stopSelf()
     }
 
-    // ---------- segments ----------
+    // ---------- capture ----------
 
-    @Suppress("DEPRECATION")
-    private fun newRecorder(): MediaRecorder =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(this) else MediaRecorder()
-
-    private fun beginSegment(): Boolean {
-        val name = "seg-${System.currentTimeMillis()}.aac"
-        val file = store.fileFor(name)
-        val rec = newRecorder()
-        try {
-            rec.setAudioSource(MediaRecorder.AudioSource.MIC)
-            rec.setOutputFormat(MediaRecorder.OutputFormat.AAC_ADTS)
-            rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            rec.setAudioSamplingRate(16000)
-            rec.setAudioChannels(1)
-            rec.setAudioEncodingBitRate(bitrate)
-            rec.setOutputFile(file.absolutePath)
-            rec.setOnErrorListener { failed, _, _ ->
-                handler.post {
-                    if (failed === recorder) {
-                        restartSegment("Recording stopped because of an audio error. The phone may be out of storage. Open Longhand and tap Resume.")
-                    }
-                }
-            }
-            rec.prepare()
-            rec.start()
-        } catch (e: Exception) {
-            try { rec.release() } catch (ignored: Exception) { }
-            file.delete()
-            return false
-        }
-        recorder = rec
-        currentFile = name
-        currentStartWall = System.currentTimeMillis()
-        store.markOpen(name, currentStartWall)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) watchForSilencing(rec)
+    /**
+     * Opens the microphone and starts encoding. The recorder asks for each file as it needs one and hands it
+     * back when it is finished, which is also how a skipped silence reaches the web layer: the file simply
+     * ends, and the next one starts later.
+     */
+    private fun startCapture(): Boolean {
+        if (capture?.isRunning == true) return true
+        val recorder = PcmAacRecorder(bitrate, segmentMs, skipSilence, sink)
+        if (!recorder.start()) return false
+        capture = recorder
         return true
     }
 
-    /** Finishes the file being written and tells the web layer about it. Does nothing when no file is open. */
-    private fun closeSegment() {
-        val rec = recorder ?: return
-        val name = currentFile ?: return
-        val end = System.currentTimeMillis()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) stopWatchingForSilencing(rec)
-        var cleanStop = true
-        try {
-            rec.stop()
-        } catch (e: RuntimeException) {
-            // Thrown when the recorder has produced nothing yet, or has already failed.
-            cleanStop = false
+    private fun stopCapture() {
+        val recorder = capture ?: return
+        capture = null
+        recorder.stop()
+    }
+
+    /**
+     * Called from the capture thread. Everything that touches the store, the state or the listener is posted
+     * to the main thread, except openNextFile, which the recorder waits on and which only creates a file.
+     */
+    private val sink = object : PcmAacRecorder.Sink {
+        override fun openNextFile(startWall: Long): java.io.File? {
+            val name = "seg-$startWall.aac"
+            val file = store.fileFor(name)
+            return try {
+                file.parentFile?.mkdirs()
+                currentFile = name
+                currentStartWall = startWall
+                handler.post { store.markOpen(name, startWall) }
+                file
+            } catch (e: Exception) {
+                null
+            }
         }
-        try { rec.release() } catch (ignored: Exception) { }
-        recorder = null
-        currentFile = null
-        val entry = store.close(name, end, truncated = !cleanStop) ?: return
-        listener?.onSegmentClosed(entry)
-    }
 
-    private val rotateRunnable = Runnable { rotate() }
+        override fun closeFile(file: java.io.File, startWall: Long, endWall: Long, audioMs: Long) {
+            val name = file.name
+            handler.post {
+                if (currentFile == name) currentFile = null
+                // markOpen was posted before this, so the entry is there by now.
+                val entry = store.close(name, endWall, truncated = false, encodedMs = audioMs)
+                if (entry != null) listener?.onSegmentClosed(entry)
+            }
+        }
 
-    private fun scheduleRotation() {
-        handler.removeCallbacks(rotateRunnable)
-        handler.postDelayed(rotateRunnable, segmentMs)
-    }
+        override fun onLevel(rms: Double) {
+            if (!showLevels) return
+            handler.post { if (state == State.RECORDING && showLevels) listener?.onLevel(rms) }
+        }
 
-    private fun rotate() {
-        if (recorder == null) return
-        closeSegment()
-        if (beginSegment()) {
-            scheduleRotation()
-        } else {
-            enterInterrupted("Recording stopped because the microphone could not be restarted. Open Longhand and tap Resume.")
+        override fun onFailure(message: String) {
+            handler.post { onCaptureFailed(message) }
         }
     }
 
-    /** Used when something went wrong with the current file: close it and carry on in a new one. */
-    private fun restartSegment(failureReason: String) {
-        if (state != State.RECORDING && !(state == State.INTERRUPTED && recorder != null)) return
-        // Stops a broken recorder from restarting in a tight loop (a full disk fails again at once).
+    /** The capture thread has stopped on its own. Try once to start again, then give up and say so. */
+    private fun onCaptureFailed(message: String) {
+        if (state != State.RECORDING) return
+        capture = null
         val now = System.currentTimeMillis()
         restartTimes.removeAll { now - it > 30_000 }
         restartTimes.add(now)
-        if (restartTimes.size > 3) {
-            enterInterrupted(failureReason)
-            return
+        if (restartTimes.size > 3 || !startCapture()) {
+            enterInterrupted(message)
         }
-        closeSegment()
-        if (beginSegment()) scheduleRotation() else enterInterrupted(failureReason)
     }
 
     private fun enterInterrupted(reason: String) {
-        closeSegment()
-        handler.removeCallbacks(rotateRunnable)
-        handler.removeCallbacks(levelRunnable)
+        stopCapture()
         handler.removeCallbacks(silencePoll)
         silenced = false
         state = State.INTERRUPTED
@@ -314,29 +295,39 @@ class RecordingService : Service() {
 
     // ---------- microphone taken by a call or another app (Android 10 and later) ----------
 
+    /**
+     * During a phone call Android does not stop us: it quietly feeds silence. This callback is how we find out,
+     * so the transcript can show an honest gap instead of an unexplained silence. It watches the app's own
+     * recording, whichever file is being written at the time.
+     */
+    private fun watchForSilencing() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || recordingCallback != null) return
+        registerSilenceCallback()
+    }
+
     @RequiresApi(Build.VERSION_CODES.Q)
-    private fun watchForSilencing(rec: MediaRecorder) {
-        // During a phone call Android does not stop us: it quietly feeds silence. This callback is how we find
-        // out, so the transcript can show an honest gap instead of an unexplained silence.
+    private fun registerSilenceCallback() {
+        val manager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         val callback = object : AudioManager.AudioRecordingCallback() {
             override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
                 val nowSilenced = configs.any { it.isClientSilenced }
-                handler.post { if (rec === recorder) onSilencedChanged(nowSilenced) }
+                handler.post { onSilencedChanged(nowSilenced) }
             }
         }
         try {
-            rec.registerAudioRecordingCallback(ContextCompat.getMainExecutor(this), callback)
+            manager.registerAudioRecordingCallback(callback, handler)
             recordingCallback = callback
         } catch (e: Exception) {
             recordingCallback = null
         }
     }
 
-    @RequiresApi(Build.VERSION_CODES.Q)
-    private fun stopWatchingForSilencing(rec: MediaRecorder) {
+    private fun stopWatchingForSilencing() {
         val callback = recordingCallback ?: return
-        try { rec.unregisterAudioRecordingCallback(callback) } catch (ignored: Exception) { }
         recordingCallback = null
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val manager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        try { manager.unregisterAudioRecordingCallback(callback) } catch (ignored: Exception) { }
     }
 
     private fun onSilencedChanged(nowSilenced: Boolean) {
@@ -344,65 +335,40 @@ class RecordingService : Service() {
         if (nowSilenced && state == State.RECORDING) {
             silenced = true
             state = State.INTERRUPTED
-            handler.removeCallbacks(levelRunnable)
             updateNotification()
             listener?.onInterrupted("A phone call or another app is using the microphone. Recording carries on by itself when it is free.")
             handler.postDelayed(silencePoll, SILENCE_POLL_MS)
         } else if (!nowSilenced && silenced && state == State.INTERRUPTED) {
             silenced = false
             handler.removeCallbacks(silencePoll)
-            // Start a clean file, so the silent stretch ends with the old one.
-            closeSegment()
-            if (beginSegment()) {
-                state = State.RECORDING
-                scheduleRotation()
-                scheduleLevels()
-                updateNotification()
-                listener?.onResumed()
-            } else {
-                enterInterrupted("Recording could not continue after the call. Open Longhand and tap Resume.")
-            }
+            // The capture thread never stopped: Android was feeding it silence, which it skipped or recorded
+            // like any other quiet. Nothing to restart, only the state to put back.
+            state = State.RECORDING
+            updateNotification()
+            listener?.onResumed()
         }
     }
 
     /**
-     * A safety net for the callback above: a new recorder (after a rotation) is not guaranteed a callback when
-     * nothing changes, so while silenced we also ask every few seconds.
+     * A safety net for the callback above, which is not guaranteed to fire again when nothing else changes.
      */
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun stillSilenced(): Boolean {
+        val manager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return true
+        return try {
+            manager.activeRecordingConfigurations.any { it.isClientSilenced }
+        } catch (e: Exception) {
+            true
+        }
+    }
+
     private val silencePoll = object : Runnable {
         override fun run() {
-            val rec = recorder
-            if (!silenced || rec == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-            val stillSilenced = try {
-                rec.activeRecordingConfiguration?.isClientSilenced ?: true
-            } catch (e: Exception) {
-                true
-            }
-            if (stillSilenced) handler.postDelayed(this, SILENCE_POLL_MS) else onSilencedChanged(false)
+            if (!silenced || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+            if (stillSilenced()) handler.postDelayed(this, SILENCE_POLL_MS) else onSilencedChanged(false)
         }
     }
 
-    // ---------- level meter ----------
-
-    private val levelRunnable = object : Runnable {
-        override fun run() {
-            val rec = recorder
-            if (state != State.RECORDING || rec == null || !showLevels) return
-            try {
-                // maxAmplitude is the loudest sample since the last call (0 to 32767). Speech peaks sit roughly
-                // three times above its average level, which is what the meter in the app expects.
-                val peak = rec.maxAmplitude / 32767.0
-                listener?.onLevel((peak / 3.0).coerceIn(0.0, 1.0))
-            } catch (ignored: Exception) { }
-            handler.postDelayed(this, LEVEL_MS)
-        }
-    }
-
-    /** The meter only runs while someone can see it; over a twenty hour day that matters for the battery. */
-    private fun scheduleLevels() {
-        handler.removeCallbacks(levelRunnable)
-        if (showLevels && state == State.RECORDING) handler.postDelayed(levelRunnable, LEVEL_MS)
-    }
 
     // ---------- wake lock and notification ----------
 
@@ -470,10 +436,10 @@ class RecordingService : Service() {
         const val ACTION_STOP = "app.longhand.recorderbridge.STOP"
         const val EXTRA_BITRATE = "bitrate"
         const val EXTRA_SEGMENT_SECONDS = "segmentSeconds"
+        const val EXTRA_SKIP_SILENCE = "skipSilence"
 
         private const val CHANNEL_ID = "longhand_recording"
         private const val NOTIFICATION_ID = 4711
-        private const val LEVEL_MS = 200L
         private const val SILENCE_POLL_MS = 3000L
 
         /** The running service, or null. Only touched on the main thread. */
