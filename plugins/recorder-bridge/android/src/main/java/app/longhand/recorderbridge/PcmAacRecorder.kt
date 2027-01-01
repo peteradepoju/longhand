@@ -343,7 +343,9 @@ class PcmAacRecorder(
                 if (!endOfFile || idle++ >= 2) return true
                 continue
             }
-            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || index == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) continue
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
+            // Any other negative answer means there is nothing to take right now. (One of them, the old
+            // "buffers changed" notice, has not been sent by Android since version 5.)
             if (index < 0) return true
             idle = 0
             // The first buffer is the encoder describing itself. ADTS carries that in every frame, so it is of
