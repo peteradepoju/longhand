@@ -24,8 +24,8 @@ Everything else (transcripts, notes, exports) is the same code as the web app.
 
 - **Size.** The phones record a format called AAC. Expect about 7 MB per hour on the Smallest and Balanced
   settings and about 11 MB per hour on Clearer. A 20 hour day is roughly 150 to 220 MB.
-- **Silence is skipped on phones too**, on the same setting as the web version: always, only in all-day mode,
-  or never. A quiet stretch longer than three seconds ends the file being written, and the next file starts
+- **Silence is skipped on phones too**, on the same setting as the web version, which now appears in the phone
+  apps' Settings as well: always, only in all-day mode (the default), or never. A quiet stretch longer than three seconds ends the file being written, and the next file starts
   when speech returns. How much that saves depends on the room; a day with long quiet stretches can come down
   to a fraction of the sizes above. This was only ever compiled, never run on a phone, so treat the first
   all-day recording you make as the real test and check the length against the clock.

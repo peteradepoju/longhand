@@ -40,7 +40,7 @@ function recordingSection() {
   const current = String(getSetting('bitrate'));
   return section('recording', 'Recording', 'A full 20 hour day at Balanced is about 100 MB.',
     choiceGroup({ legend: 'Quality', name: 'bitrate', options: quality, value: quality.some((q) => q.value === current) ? current : '12000', onchange: (v) => save('bitrate', Number(v)) }),
-    native ? null : field('Skip long silences', select([
+    field('Skip long silences', select([
       { value: 'allday', label: 'Only in All day recordings' },
       { value: 'always', label: 'Always' },
       { value: 'never', label: 'Never' },

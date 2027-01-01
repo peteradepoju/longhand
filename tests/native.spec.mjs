@@ -713,6 +713,13 @@ function structural() {
     ktCapture.length > 6000 && missing.length === 0 && balanced(ktCapture), 'missing: ' + missing.join(', '));
   check('Kotlin segment store (structure only, NOT compiled): JSON index in filesDir/recordings', ktStore.length > 2000 && has(ktStore, ['index.json', 'filesDir', '"recordings"', 'recoverLeftovers']).length === 0 && balanced(ktStore));
 
+  // The phones can skip silence now, so the setting has to be reachable there. Keeping the screen on is still
+  // a browser-only idea, because the native apps record with the screen off by design.
+  const settingsView = read('www/js/ui/settings-view.js');
+  check('settings: phones can choose when silences are skipped, and are not offered the screen-on toggle',
+    /\n    field\('Skip long silences'/.test(settingsView) && settingsView.includes("native ? null : toggle('Keep the screen on"),
+    'settings-view.js still gates the silence setting on native, or no longer gates the screen-on toggle');
+
   const manifest = read('plugins/recorder-bridge/android/src/main/AndroidManifest.xml');
   missing = has(manifest, ['android.permission.RECORD_AUDIO', 'android.permission.FOREGROUND_SERVICE"', 'android.permission.FOREGROUND_SERVICE_MICROPHONE', 'android.permission.POST_NOTIFICATIONS', 'android.permission.WAKE_LOCK',
     'app.longhand.recorderbridge.RecordingService', 'android:foregroundServiceType="microphone"', 'android:exported="false"']);
