@@ -81,6 +81,13 @@ Please read this part. It is the honest state of the work.
 
 **Tested**
 
+- The arithmetic the phones use to hear silence, run over the gaps fixture at both the buffer sizes the two
+  phones use. It finds the one long silence and no other, skips about 16 of its 19 seconds, keeps the speech on
+  both sides of it whole, and starts writing again before speech returns rather than after. This does not prove
+  the phone code runs, only that the numbers it runs on are right.
+- The seven byte header the phones put in front of every AAC frame, compared byte for byte against the headers
+  ffmpeg writes into a real file, across 200 frames. A single wrong bit there would make every recording
+  unplayable, so this one is worth its place.
 - The web side of the recorder bridge: starting, pausing, resuming and stopping, copying each finished audio
   file into the app's library, exact totals, recovery after the app is killed, and carrying on after the page
   is reloaded. This is tested automatically (`node tests/native.spec.mjs`) against a stand-in for the phone,

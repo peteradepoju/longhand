@@ -21,6 +21,7 @@ const { chromium } = createRequire(import.meta.url)('playwright');
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
 const WAV = join(here, 'fixtures', 'meeting.wav');
+const GAPS = join(here, 'fixtures', 'gaps.wav');
 const SCRATCH = process.env.LONGHAND_SCRATCH || mkdtempSync(join(tmpdir(), 'longhand-native-'));
 mkdirSync(SCRATCH, { recursive: true });
 
@@ -516,6 +517,123 @@ async function scenarioExport(browser, base) {
   await context.close();
 }
 
+/**
+ * The two native recorders decide when to stop and start writing from the loudness of each buffer, using the
+ * same arithmetic as the browser's worklet. Get it wrong and words go missing, which is the worst thing this
+ * app can do. The native code cannot run here, so the arithmetic is repeated below, exactly, and run over the
+ * real gaps fixture: a talk, a long silence, then another talk. Both buffer sizes the phones actually use are
+ * tried, because iOS hands over about 85 ms at a time and Android 20 ms.
+ */
+function silenceCheck() {
+  const out = join(SCRATCH, 'gaps.f32');
+  const made = run('ffmpeg', ['-hide_banner', '-v', 'error', '-y', '-i', GAPS, '-ac', '1', '-ar', '16000', '-f', 'f32le', out]);
+  if (made.status !== 0) { check('silence: fixture decoded', false, made.stderr); return; }
+  const raw = readFileSync(out);
+  const pcm = new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4);
+  const totalMs = pcm.length / 16000 * 1000;
+
+  // MIN_THRESHOLD, NOISE_RATIO, NOISE_CAP, HANGOVER_MS and SILENCE_MS in PcmAacRecorder.kt and
+  // AudioSegmentRecorder.swift, and the same five numbers in the browser's recorder.
+  const written = (chunkMs) => {
+    const MIN = 0.008, RATIO = 3, CAP = 0.02, HANG = 300, SIL = 3000;
+    const n = Math.round(16000 * chunkMs / 1000);
+    let floor = MIN, hangUntil = 0, quietSince = 0, writing = false;
+    const spans = [];
+    for (let i = 0; i + n <= pcm.length; i += n) {
+      const at = i / 16000 * 1000 + chunkMs;
+      let sum = 0;
+      for (let k = i; k < i + n; k++) sum += pcm[k] * pcm[k];
+      const rms = Math.sqrt(sum / n);
+      floor = rms < floor ? rms : Math.min(CAP, floor * 0.99 + rms * 0.01);
+      if (rms >= Math.max(floor * RATIO, MIN)) { hangUntil = at + HANG; quietSince = 0; }
+      else if (at >= hangUntil && quietSince === 0) { quietSince = at; }
+      const speaking = quietSince === 0 || at - quietSince < SIL;
+      if (speaking && !writing) { writing = true; spans.push({ from: at, to: totalMs }); }
+      else if (!speaking && writing) { writing = false; spans[spans.length - 1].to = at; }
+    }
+    return spans;
+  };
+
+  const fine = written(20);       // Android
+  const coarse = written(85.333); // iOS
+  check('silence: the one long gap in the fixture is found, and only that one',
+    fine.length === 2 && coarse.length === 2, `${fine.length} and ${coarse.length} stretches written`);
+  if (fine.length !== 2 || coarse.length !== 2) return;
+
+  const gap = (spans) => (spans[1].from - spans[0].to) / 1000;
+  // The fixture's silence is 19.25 s. Three of those seconds are spent confirming it really is silence, so a
+  // correct recorder skips about 16 and keeps the rest. Skipping much more would mean eating into speech.
+  check('silence: about 16 of the fixture\'s 19.25 quiet seconds are skipped, never more',
+    gap(fine) > 14 && gap(fine) < 17.5 && gap(coarse) > 14 && gap(coarse) < 17.5,
+    `skipped ${gap(fine).toFixed(2)} s at 20 ms and ${gap(coarse).toFixed(2)} s at 85 ms`);
+  check('silence: writing starts at the very beginning and runs to the very end, so no speech is cut',
+    fine[0].from < 200 && coarse[0].from < 200 && fine[1].to >= totalMs - 200 && coarse[1].to >= totalMs - 200,
+    `starts ${fine[0].from.toFixed(0)} ms and ${coarse[0].from.toFixed(0)} ms, ends ${fine[1].to.toFixed(0)} ms of ${totalMs.toFixed(0)} ms`);
+  check('silence: the two phones agree on where the gap is, within a fifth of a second',
+    Math.abs(fine[0].to - coarse[0].to) < 200 && Math.abs(fine[1].from - coarse[1].from) < 200,
+    `ends ${fine[0].to.toFixed(0)} vs ${coarse[0].to.toFixed(0)} ms, resumes ${fine[1].from.toFixed(0)} vs ${coarse[1].from.toFixed(0)} ms`);
+  check('silence: the recorder starts writing again before speech returns, never after it',
+    fine[1].from < 64000 && coarse[1].from < 64000,
+    `resumes at ${(fine[1].from / 1000).toFixed(2)} s; speech returns at about 65 s`);
+}
+
+// ---------------------------------------------------------------- the ADTS header both apps write by hand
+
+/**
+ * Both native recorders encode AAC packets themselves and put the seven byte ADTS header in front of each one.
+ * That header is pure arithmetic, it was written without a phone to try it on, and a single misplaced bit
+ * makes every recording unplayable. Here the same arithmetic is done in JavaScript and checked against the
+ * headers ffmpeg writes into a real 16 kHz mono AAC file, frame by frame.
+ */
+function adtsCheck() {
+  const file = join(SCRATCH, 'adts-reference.aac');
+  const made = run('ffmpeg', ['-hide_banner', '-v', 'error', '-y', '-i', WAV, '-ac', '1', '-ar', '16000',
+    '-c:a', 'aac', '-b:a', '16k', '-f', 'adts', file]);
+  if (made.status !== 0) { check('ADTS: reference file made', false, made.stderr); return; }
+  const data = readFileSync(file);
+
+  // The same six bytes as fillAdts() in PcmAacRecorder.kt and adtsHeader() in PcmAacEncoder.swift.
+  const header = (length) => {
+    const profile = 2, samplingIndex = 8, channels = 1;
+    return Buffer.from([
+      0xFF,
+      0xF1,
+      ((profile - 1) << 6) + (samplingIndex << 2) + (channels >> 2),
+      ((((channels & 3) << 6) + (length >> 11)) & 0xFF),
+      (length & 0x7FF) >> 3,
+      ((((length & 7) << 5) + 0x1F) & 0xFF),
+      0xFC,
+    ]);
+  };
+
+  let at = 0, frames = 0, wrong = 0, firstWrong = '';
+  while (at + 7 <= data.length && frames < 200) {
+    const real = data.subarray(at, at + 7);
+    if (real[0] !== 0xFF || (real[1] & 0xF0) !== 0xF0) break;
+    const length = ((real[3] & 3) << 11) | (real[4] << 3) | ((real[5] >> 5) & 7);
+    if (length < 8) break;
+    const mine = header(length);
+    if (!mine.equals(real)) {
+      wrong++;
+      if (!firstWrong) firstWrong = `frame ${frames}: ffmpeg ${real.toString('hex')}, ours ${mine.toString('hex')}`;
+    }
+    frames++;
+    at += length;
+  }
+  check('ADTS: the header the phone apps write matches the one ffmpeg writes, on every frame of a real file',
+    frames > 50 && wrong === 0, firstWrong || `${frames} frames compared`);
+
+  // And the two native files really do contain that arithmetic, so this check cannot drift away from them.
+  const source = (rel) => (existsSync(join(root, rel)) ? readFileSync(join(root, rel), 'utf8') : '');
+  const kt = source('plugins/recorder-bridge/android/src/main/java/app/longhand/recorderbridge/PcmAacRecorder.kt');
+  const sw = source('plugins/recorder-bridge/ios/Sources/RecorderBridgePlugin/PcmAacEncoder.swift');
+  // Kotlin spells the shifts "shl" and "shr", Swift spells them "<<" and ">>", so each is checked in its own words.
+  const ktPieces = ['(profile - 1) shl 6', 'samplingIndex shl 2', 'channels shr 2', 'length shr 11', '(length and 0x7FF) shr 3', '(length and 7) shl 5'];
+  const swPieces = ['(profile - 1) << 6', 'samplingIndex << 2', 'channels >> 2', 'length >> 11', '(length & 0x7FF) >> 3', '(length & 7) << 5'];
+  const lacking = ktPieces.filter((piece) => !kt.includes(piece)).concat(swPieces.filter((piece) => !sw.includes(piece)));
+  check('ADTS: both native files build the header the same way this check does', lacking.length === 0, lacking.join(', '));
+}
+
 // ---------------------------------------------------------------- structural checks of the native project
 
 function structural() {
@@ -644,6 +762,8 @@ try {
   await browser.close();
   server.close();
 }
+silenceCheck();
+adtsCheck();
 structural();
 
 console.log(failed ? `\n${failed} check(s) FAILED` : '\nall native checks passed (web side of the bridge; Swift and Kotlin were checked for structure only, not compiled)');
