@@ -1,0 +1,152 @@
+# iPhone app.
+#
+# Job 1 (compile) runs on every push and needs no secrets. It builds the app for the iPhone simulator, which is
+# the first real check that the Swift code compiles: that code was written on Linux, where it cannot be built.
+#
+# Jobs 2 and 3 run only when started by hand (Actions tab, "iOS", "Run workflow") and need the secrets listed in
+# docs/native.md:
+#   APPLE_TEAM_ID, ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8_BASE64,
+#   MATCH_GIT_URL, MATCH_GIT_BASIC_AUTHORIZATION, MATCH_PASSWORD
+# and optionally the repository variable APP_IDENTIFIER (defaults to app.longhand.recorder).
+name: iOS
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: What to do
+        type: choice
+        default: compile-only
+        options:
+          - compile-only
+          - setup-signing
+          - testflight
+
+concurrency:
+  group: ios-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    name: Compile check (simulator, no signing)
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # --ignore-scripts: the native build needs none of the install scripts, and some are slow.
+      - name: Install JavaScript dependencies
+        run: npm ci --ignore-scripts
+
+      # The app loads its libraries (Word, PDF, audio, on-device speech) from www/vendor, which is not in
+      # the repository. Without this step the app builds but those features fail on the phone at runtime.
+      - name: Copy the libraries into www/vendor
+        run: npm run vendor
+
+      - name: Copy the web app into the iOS project
+        run: npx cap sync ios
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build for the simulator
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            build | tee "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: Keep the build log when the build fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-compile-log
+          path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore
+
+  setup-signing:
+    name: Create signing certificate and profile (one time)
+    if: github.event_name == 'workflow_dispatch' && inputs.job == 'setup-signing'
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      APP_IDENTIFIER: ${{ vars.APP_IDENTIFIER }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+      MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+      MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+
+      - name: Create and store the certificate and profile
+        run: bundle exec fastlane ios setup_signing
+
+  testflight:
+    name: Build and upload to TestFlight
+    if: github.event_name == 'workflow_dispatch' && inputs.job == 'testflight'
+    needs: compile
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      APP_IDENTIFIER: ${{ vars.APP_IDENTIFIER }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+      MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+      MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install JavaScript dependencies
+        run: npm ci --ignore-scripts
+
+      # The app loads its libraries (Word, PDF, audio, on-device speech) from www/vendor, which is not in
+      # the repository. Without this step the app builds but those features fail on the phone at runtime.
+      - name: Copy the libraries into www/vendor
+        run: npm run vendor
+
+      - name: Copy the web app into the iOS project
+        run: npx cap sync ios
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+
+      - name: Build, sign and upload
+        run: bundle exec fastlane ios beta
+
+      - name: Keep the signed app
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: longhand-ios
+          path: build/*.ipa
+          if-no-files-found: ignore

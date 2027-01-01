@@ -1,0 +1,24 @@
+{
+  "name": "longhand",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Long-duration voice recorder with transcription and structured notes",
+  "type": "module",
+  "scripts": {
+    "vendor": "node scripts/vendor.mjs",
+    "serve": "node scripts/serve.mjs",
+    "test": "node tests/run.mjs"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.7.2",
+    "@capacitor/cli": "8.7.2",
+    "@capacitor/core": "8.7.2",
+    "@capacitor/ios": "8.7.2",
+    "@huggingface/transformers": "4.4.0",
+    "docx": "9.24.0",
+    "fflate": "0.8.4",
+    "mediabunny": "1.66.8",
+    "pdfmake": "0.3.16",
+    "recorder-bridge": "file:plugins/recorder-bridge"
+  }
+}

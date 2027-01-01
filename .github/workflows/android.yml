@@ -1,0 +1,134 @@
+# Android app.
+#
+# Job 1 (debug) runs on every push and needs no secrets. It builds an installable test APK and attaches it to
+# the run as "longhand-debug-apk". It is also the first real check that the Kotlin code compiles: that code was
+# written without an Android toolchain.
+#
+# Job 2 (release) runs only when started by hand with "release" ticked, and needs the secrets listed in
+# docs/native.md:
+#   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
+name: Android
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Also build the signed release (needs the keystore secrets)
+        type: boolean
+        default: false
+
+concurrency:
+  group: android-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  debug:
+    name: Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      # --ignore-scripts: the native build needs none of the install scripts, and some are slow.
+      - name: Install JavaScript dependencies
+        run: npm ci --ignore-scripts
+
+      # The app loads its libraries (Word, PDF, audio, on-device speech) from www/vendor, which is not in
+      # the repository. Without this step the app builds but those features fail on the phone at runtime.
+      - name: Copy the libraries into www/vendor
+        run: npm run vendor
+
+      - name: Copy the web app into the Android project
+        run: npx cap sync android
+
+      - name: Build the debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Attach the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: longhand-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  release:
+    name: Signed release (APK and Play bundle)
+    if: github.event_name == 'workflow_dispatch' && inputs.release
+    needs: debug
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install JavaScript dependencies
+        run: npm ci --ignore-scripts
+
+      # The app loads its libraries (Word, PDF, audio, on-device speech) from www/vendor, which is not in
+      # the repository. Without this step the app builds but those features fail on the phone at runtime.
+      - name: Copy the libraries into www/vendor
+        run: npm run vendor
+
+      - name: Copy the web app into the Android project
+        run: npx cap sync android
+
+      - name: Check that the signing secrets are set
+        run: |
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::The secret $name is not set. See docs/native.md."
+              exit 1
+            fi
+          done
+
+      # The keystore only ever exists in the runner's temporary folder and is never written into the repository.
+      - name: Restore the keystore
+        run: echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/longhand-release.keystore"
+
+      - name: Build the signed APK and bundle
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace \
+            -PlonghandVersionCode="${{ github.run_number }}" \
+            -Pandroid.injected.signing.store.file="$RUNNER_TEMP/longhand-release.keystore" \
+            -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
+
+      - name: Attach the signed files
+        uses: actions/upload-artifact@v4
+        with:
+          name: longhand-release
+          path: |
+            android/app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error

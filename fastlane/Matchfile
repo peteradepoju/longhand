@@ -1,0 +1,14 @@
+# fastlane match keeps the signing certificate and provisioning profile, encrypted, in a private git repository,
+# so any build machine can sign the app without a person clicking through Xcode.
+
+# The private repository, for example "https://github.com/your-account/longhand-certificates.git".
+git_url(ENV["MATCH_GIT_URL"].to_s.empty? ? "https://github.com/REPLACE_WITH_ACCOUNT/longhand-certificates.git" : ENV["MATCH_GIT_URL"])
+
+storage_mode("git")
+type("appstore")
+app_identifier([ENV["APP_IDENTIFIER"].to_s.empty? ? "app.longhand.recorder" : ENV["APP_IDENTIFIER"]])
+team_id(ENV["APPLE_TEAM_ID"].to_s.empty? ? "REPLACE_WITH_TEAM_ID" : ENV["APPLE_TEAM_ID"])
+
+# Also read from the environment, never written here:
+#   MATCH_PASSWORD                  the passphrase that encrypts the repository's contents
+#   MATCH_GIT_BASIC_AUTHORIZATION   base64 of "github-username:personal-access-token" with access to that repository

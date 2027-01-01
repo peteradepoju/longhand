@@ -1,0 +1,9 @@
+# Values fastlane needs to know which app and which Apple account it is working for.
+# Nothing here is secret. The real values come from the GitHub repository settings (see docs/native.md);
+# the placeholders below are only used when a value is missing.
+
+# The app's bundle id. It must match the one registered at developer.apple.com.
+app_identifier(ENV["APP_IDENTIFIER"].to_s.empty? ? "app.longhand.recorder" : ENV["APP_IDENTIFIER"])
+
+# The ten-character Apple Developer Team ID, for example "A1B2C3D4E5".
+team_id(ENV["APPLE_TEAM_ID"].to_s.empty? ? "REPLACE_WITH_TEAM_ID" : ENV["APPLE_TEAM_ID"])

@@ -1,0 +1,27 @@
+{
+  "name": "recorder-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Longhand native recorder: long, locked-screen audio recording in small AAC segments for iOS and Android",
+  "type": "module",
+  "main": "dist/plugin.js",
+  "module": "dist/plugin.js",
+  "files": [
+    "dist/",
+    "ios/Sources/",
+    "android/src/main/",
+    "android/build.gradle",
+    "Package.swift"
+  ],
+  "peerDependencies": {
+    "@capacitor/core": ">=8.0.0"
+  },
+  "capacitor": {
+    "ios": {
+      "src": "ios"
+    },
+    "android": {
+      "src": "android"
+    }
+  }
+}

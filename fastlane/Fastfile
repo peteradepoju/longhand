@@ -1,0 +1,94 @@
+# Release automation for the iPhone app. Run from the repository root:
+#
+#   bundle exec fastlane ios setup_signing   one time: create the certificate and profile and store them with match
+#   bundle exec fastlane ios beta            build, sign and upload a build to TestFlight
+#
+# Both are normally run by GitHub Actions (.github/workflows/ios.yml), not by hand.
+#
+# Secrets, all read from the environment and never written in this file:
+#   APPLE_TEAM_ID                   ten-character Apple Developer Team ID
+#   ASC_KEY_ID                      App Store Connect API key: Key ID
+#   ASC_ISSUER_ID                   App Store Connect API key: Issuer ID
+#   ASC_KEY_P8_BASE64               the .p8 key file, base64 encoded
+#   MATCH_GIT_URL                   private git repository that holds the encrypted certificates
+#   MATCH_GIT_BASIC_AUTHORIZATION   base64 of "github-username:personal-access-token" for that repository
+#   MATCH_PASSWORD                  passphrase that encrypts the certificates
+# Optional:
+#   APP_IDENTIFIER                  bundle id, when it is not app.longhand.recorder
+#
+# NOTE: this file was written without a Mac and has not been run yet. The first TestFlight run is its test.
+
+default_platform(:ios)
+
+APP_ID = ENV["APP_IDENTIFIER"].to_s.empty? ? "app.longhand.recorder" : ENV["APP_IDENTIFIER"]
+TEAM_ID = ENV["APPLE_TEAM_ID"]
+XCODE_PROJECT = "ios/App/App.xcodeproj"
+
+# Stops early with a readable message instead of failing deep inside a build.
+def require_env(*names)
+  missing = names.select { |name| ENV[name].to_s.empty? }
+  UI.user_error!("Missing settings: #{missing.join(', ')}. See docs/native.md for where each one comes from.") unless missing.empty?
+end
+
+# Signs in to App Store Connect with an API key, so no Apple ID password or two-factor code is needed.
+def connect_key
+  require_env("ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_KEY_P8_BASE64")
+  app_store_connect_api_key(
+    key_id: ENV["ASC_KEY_ID"],
+    issuer_id: ENV["ASC_ISSUER_ID"],
+    key_content: ENV["ASC_KEY_P8_BASE64"],
+    is_key_content_base64: true,
+    in_house: false
+  )
+end
+
+platform :ios do
+  desc "One time: create the distribution certificate and App Store profile and store them with match"
+  lane :setup_signing do
+    require_env("APPLE_TEAM_ID", "MATCH_GIT_URL", "MATCH_PASSWORD")
+    setup_ci
+    key = connect_key
+    match(type: "appstore", app_identifier: APP_ID, team_id: TEAM_ID, api_key: key, readonly: false)
+  end
+
+  desc "Build, sign and upload a build to TestFlight"
+  lane :beta do
+    require_env("APPLE_TEAM_ID", "MATCH_GIT_URL", "MATCH_PASSWORD")
+    setup_ci
+    key = connect_key
+
+    # Fetch the certificate and profile. readonly: a release build must never create or revoke anything.
+    match(type: "appstore", app_identifier: APP_ID, team_id: TEAM_ID, api_key: key, readonly: true)
+    profile = ENV["sigh_#{APP_ID}_appstore_profile-name"]
+
+    # The project is set to automatic signing for everyday work. A build machine has no Apple ID signed in,
+    # so switch this checkout to the certificate and profile match just installed.
+    update_code_signing_settings(
+      use_automatic_signing: false,
+      path: XCODE_PROJECT,
+      targets: ["App"],
+      team_id: TEAM_ID,
+      bundle_identifier: APP_ID,
+      code_sign_identity: "Apple Distribution",
+      profile_name: profile,
+      build_configurations: ["Release"]
+    )
+
+    # TestFlight refuses a build number it has seen before. The run number only ever goes up.
+    build_number = ENV["GITHUB_RUN_NUMBER"] || Time.now.strftime("%Y%m%d%H%M")
+
+    build_app(
+      project: XCODE_PROJECT,
+      scheme: "App",
+      configuration: "Release",
+      export_method: "app-store",
+      export_options: { provisioningProfiles: { APP_ID => profile } },
+      xcargs: "CURRENT_PROJECT_VERSION=#{build_number}",
+      output_directory: "build",
+      output_name: "Longhand.ipa"
+    )
+
+    # Apple takes some minutes to process a build; there is no need to keep the build machine waiting for it.
+    upload_to_testflight(api_key: key, skip_waiting_for_build_processing: true)
+  end
+end
