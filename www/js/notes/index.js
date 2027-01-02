@@ -73,6 +73,23 @@ async function loadParagraphs(recId, test) {
   return stt.getParagraphs(recId);
 }
 
+/**
+ * For a sermon, with the setting on, leave out the voices that are not the preacher's.
+ *
+ * Someone recording from the pews picks up the people around them as well as the preacher. Those asides stay
+ * in the transcript and stay on screen: this only keeps them out of the notes, so a neighbour's remark cannot
+ * become a main point. It needs a transcription service that tells voices apart, which today means
+ * ElevenLabs; with any other service nothing is marked as an aside and nothing is left out.
+ *
+ * If every paragraph would go, the whole transcript is used instead. That can happen in a short recording
+ * where the preacher is barely on it, and empty notes would be worse than notes with an aside in them.
+ */
+function mainVoiceOnly(paragraphs, kind) {
+  if (kind !== 'sermon' || !getSetting('mainVoiceOnly')) return paragraphs || [];
+  const kept = (paragraphs || []).filter((p) => !p.aside);
+  return kept.length ? kept : (paragraphs || []);
+}
+
 async function setStatus(recId, patch) {
   await patchRecording(recId, (r) => ({ notes: { status: 'none', backend: null, model: null, error: null, ...(r.notes || {}), ...patch, updatedAt: Date.now() } }));
   bus.emit('notes-changed', { recId });
@@ -169,7 +186,7 @@ export async function generateNotes(recId, { kind, backend, model, onProgress, s
   if (!rec) throw new UserError('That recording could not be found. It may have been deleted.');
   const k = KINDS.includes(kind) ? kind : (KINDS.includes(rec.kind) ? rec.kind : 'other');
   const chosen = pickBackend(backend, model);
-  const paragraphs = await loadParagraphs(recId, _test);
+  const paragraphs = mainVoiceOnly(await loadParagraphs(recId, _test), k);
   if (!paragraphs?.length) {
     throw new UserError('There is no transcript for this recording yet. Transcribe it first, then generate notes.');
   }
@@ -219,11 +236,12 @@ export async function generateNotes(recId, { kind, backend, model, onProgress, s
 export async function basicNotes(recId, kind, { _test } = {}) {
   const rec = await getRecording(recId);
   if (!rec) throw new UserError('That recording could not be found. It may have been deleted.');
-  const paragraphs = await loadParagraphs(recId, _test);
+  const k = KINDS.includes(kind) ? kind : rec.kind;
+  const paragraphs = mainVoiceOnly(await loadParagraphs(recId, _test), k);
   if (!paragraphs?.length) {
     throw new UserError('There is no transcript for this recording yet. Transcribe it first, then generate notes.');
   }
-  return buildBasicNotes(rec, paragraphs, KINDS.includes(kind) ? kind : rec.kind);
+  return buildBasicNotes(rec, paragraphs, k);
 }
 
 /**

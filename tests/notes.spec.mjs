@@ -178,6 +178,7 @@ await page.evaluate(async () => {
   };
 });
 
+const setSetting = (name, value) => page.evaluate(([n, v]) => window.T.settings.setSetting(n, v), [name, value]);
 const setKeys = (keys) => page.evaluate(async (k) => {
   const { settings } = window.T;
   for (const p of ['anthropic', 'gemini', 'openai', 'groq', 'custom']) await settings.setSetting('key_' + p, k[p] || '');
@@ -635,6 +636,43 @@ try {
   r = await page.evaluate(([p]) => window.T.gen('rec_sermon', {}, p), [sermonParas]);
   ok('basic: with no key saved, generateNotes returns basic notes', !r.error && r.notes.generated_by === 'basic' && r.notes.sermon.scripture_refs.length === 2, j(r.error));
   ok('basic: no network request at all', external.length === 0 && calls.anthropic.length === 0, j(external));
+  // ---------- 7b. sermons: the preacher only ----------
+  // A sermon recorded from the pews carries the neighbours as well. With the setting on, those paragraphs are
+  // kept out of what the notes AI is shown, while the transcript itself is untouched.
+  const pewParas = [
+    { id: 'P0001', startWall: sermonParas[0].startWall, endWall: sermonParas[0].endWall, text: 'Our hope is an anchor for the soul.', speaker: 'Speaker 1', aside: false },
+    { id: 'P0002', startWall: sermonParas[0].endWall + 1000, endWall: sermonParas[0].endWall + 3000, text: 'Did you remember to park on the other road?', speaker: 'Speaker 2', aside: true },
+    { id: 'P0003', startWall: sermonParas[0].endWall + 5000, endWall: sermonParas[0].endWall + 9000, text: 'Storms do not prove the anchor has failed.', speaker: 'Speaker 1', aside: false },
+  ];
+  const sentToAi = () => JSON.stringify(calls.anthropic.map((c) => c.body));
+  await setKeys({ anthropic: KEY });
+  handlers.anthropic = () => sseReply(sermonAnswer);
+
+  await setSetting('mainVoiceOnly', true);
+  reset();
+  await page.evaluate(([p]) => window.T.gen('rec_sermon', { kind: 'sermon' }, p), [pewParas]);
+  let shown = sentToAi();
+  ok('preacher only: the neighbour\'s remark never reaches the notes AI',
+    !/park on the other road/.test(shown) && /anchor for the soul/.test(shown) && /Storms do not prove/.test(shown), shown.slice(0, 400));
+
+  reset();
+  await page.evaluate(([p]) => window.T.gen('rec_sermon', { kind: 'meeting' }, p), [pewParas]);
+  ok('preacher only: a meeting is left alone, because everyone in a meeting is meant to be heard',
+    /park on the other road/.test(sentToAi()), sentToAi().slice(0, 400));
+
+  await setSetting('mainVoiceOnly', false);
+  reset();
+  await page.evaluate(([p]) => window.T.gen('rec_sermon', { kind: 'sermon' }, p), [pewParas]);
+  ok('preacher only: with the setting off, nothing is left out', /park on the other road/.test(sentToAi()), sentToAi().slice(0, 400));
+
+  // Everything marked as an aside would leave nothing to write notes from, so the whole transcript is used.
+  await setSetting('mainVoiceOnly', true);
+  reset();
+  await page.evaluate(([p]) => window.T.gen('rec_sermon', { kind: 'sermon' }, p.map((x) => ({ ...x, aside: true }))), [pewParas]);
+  ok('preacher only: when every voice looks like an aside, the transcript is used whole rather than dropped',
+    /anchor for the soul/.test(sentToAi()) && /park on the other road/.test(sentToAi()), sentToAi().slice(0, 400));
+  await setSetting('mainVoiceOnly', false);
+
   r = await page.evaluate(() => window.T.gen('rec_sermon', {}, []));
   ok('no transcript: a plain message instead of empty notes', r.error?.name === 'UserError' && /no transcript/.test(r.error.message), j(r.error));
 

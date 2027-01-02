@@ -103,7 +103,14 @@ function transcriptionSection(rerender) {
         const area = h('textarea', { class: 'input', rows: '3', 'data-setting': 'glossary', placeholder: 'Pastor Adeyemi, Hebrews, Northfield', value: getSetting('glossary') || '' });
         area.addEventListener('change', () => save('glossary', area.value.trim()));
         return field('Glossary', area, 'Names of people, places and special terms, separated by commas. Cloud services use them to spell those words correctly.');
-      })()));
+      })()),
+    h('div', { class: 'subsection' }, h('h3', { class: 'sub-title', text: 'Sermons' }),
+      toggle('Notes follow the preacher only', !!getSetting('mainVoiceOnly'), (v) => save('mainVoiceOnly', v),
+        'For sermons recorded from the congregation. In each part of the recording, whoever speaks longest is '
+        + 'taken to be the preacher, and the other voices nearby are left out of the notes. The transcript still '
+        + 'keeps every word and shows those voices in grey. This needs a service that labels who is speaking, '
+        + 'which is ElevenLabs; with any other choice it does nothing.',
+        { 'data-setting': 'mainVoiceOnly' })));
 }
 
 // ---------- notes ----------

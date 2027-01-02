@@ -390,10 +390,27 @@ try {
     // parts out of order, across a segment boundary with no pause, with an empty part in between
     const order = buildParagraphs([part(2, [item(10, 12, 'C.')]), part(0, [item(0, 5, 'A.')]), part(1, []), part(3, [item(12.5, 14, 'D.')])]);
     const many = buildParagraphs([part(0, Array.from({ length: 12 }, (_, k) => item(k * 10, k * 10 + 1, `Line ${k}.`)))]);
+
+    // A sermon recorded from the pews: the preacher holds the floor, two neighbours chat in short bursts.
+    // The voice numbers restart in the second part, as the services that label voices really do, so the
+    // preacher is "Speaker 1" in the first part and "Speaker 2" in the second. Counting part by part is what
+    // survives that. (The real labels also carry a part prefix; it is added where the provider is parsed,
+    // not here, so these are the bare names buildParagraphs actually receives.)
+    const sermon = buildParagraphs([
+      part(0, [item(0, 120, 'Preaching at length.', 'Speaker 1'), item(30, 33, 'Pass me the order of service.', 'Speaker 2'),
+        item(60, 62, 'Is it nearly over?', 'Speaker 3'), item(130, 240, 'Still preaching.', 'Speaker 1')]),
+      part(1, [item(300, 303, 'He means the second point.', 'Speaker 1'), item(310, 430, 'The sermon continues.', 'Speaker 2')]),
+    ]);
+    // One voice only: nothing is an aside, because there is nothing to compare it with.
+    const soloAside = buildParagraphs([part(0, [item(0, 120, 'Preaching.', 'Speaker 1')])]);
+    // No labels at all (the default transcription service): nothing may be thrown away on a guess.
+    const unlabelled = buildParagraphs([part(0, [item(0, 120, 'Preaching.'), item(30, 33, 'Chatting.')])]);
     const seg = { startWall: T, timeline: [{ t: 0, wall: T }, { t: 6, wall: T + 66000 }, { t: 9, wall: T + 200000 }] };
     return {
       pause, long: long.map((p) => p.text.split(' ').length), oneItem: oneItem.map((p) => ({ words: p.text.split(' ').length, s: p.startWall - T, e: p.endWall - T })),
       speakers, solo, order, ids: many.map((p) => p.id), empty: buildParagraphs([]),
+      sermon: sermon.map((p) => ({ speaker: p.speaker, aside: p.aside, text: p.text })),
+      soloAside: soloAside.map((p) => p.aside), unlabelled: unlabelled.map((p) => p.aside),
       wall: [wallAt(seg, 0) - T, wallAt(seg, 5.999) - T, wallAt(seg, 6) - T, wallAt(seg, 8.5) - T, wallAt(seg, 10) - T, wallAt({ startWall: T }, 3) - T, wallAt({ startWall: T, timeline: [] }, -1) - T],
       providers: CLOUD_PROVIDERS.map((p) => ({ ...p })), models: DEVICE_MODELS.map((m) => ({ ...m })), T,
     };
@@ -403,6 +420,18 @@ try {
   check('paragraphs: split after about 90 words at a sentence end', JSON.stringify(units.long) === '[90,30]', JSON.stringify(units.long));
   check('paragraphs: a single long item is split at its sentence ends with interpolated times', units.oneItem.length === 2 && units.oneItem[0].words === 100 && units.oneItem[1].words === 20
     && units.oneItem[0].s === 0 && units.oneItem[1].e === 60000 && near(units.oneItem[0].e, 50000, 1500), JSON.stringify(units.oneItem));
+  // The preacher talks for 230 s in part 0 and the neighbours for 5 s, so the neighbours are the asides. In
+  // part 1 the numbering restarts and the roles swap, which is exactly what per-part counting has to survive.
+  const asides = units.sermon.filter((p) => p.aside).map((p) => p.text);
+  const kept = units.sermon.filter((p) => !p.aside).map((p) => p.speaker);
+  check('paragraphs: in each part, the voice that talks longest is the main one',
+    kept.join('|') === 'Speaker 1|Speaker 1|Speaker 2', JSON.stringify(units.sermon));
+  check('paragraphs: the other voices are marked as asides, counted part by part',
+    asides.length === 3 && asides.includes('Pass me the order of service.') && asides.includes('Is it nearly over?')
+    && asides.includes('He means the second point.'), JSON.stringify(asides));
+  check('paragraphs: one voice on its own is never an aside', units.soloAside.every((a) => a === false), JSON.stringify(units.soloAside));
+  check('paragraphs: without speaker labels nothing is marked as an aside', units.unlabelled.every((a) => a === false), JSON.stringify(units.unlabelled));
+
   check('paragraphs: speaker change starts a new paragraph', units.speakers.length === 2 && units.speakers[0].speaker === 'Speaker 1' && units.speakers[1].speaker === 'Speaker 2' && units.speakers[1].text === 'Hi. Welcome.', JSON.stringify(units.speakers));
   check('paragraphs: a single voice is left unlabelled', units.solo.length === 1 && units.solo[0].speaker === null);
   check('paragraphs: parts are ordered by segment and ids run P0001...', units.order.map((p) => p.text).join('|') === 'A.|C. D.' && JSON.stringify(units.ids.slice(0, 2).concat(units.ids.slice(-1))) === '["P0001","P0002","P0012"]' && units.empty.length === 0,

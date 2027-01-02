@@ -49,6 +49,10 @@ const KIND = {
 - decisions and action_items: follow rule 7 closely. These are what people will act on, so miss none and invent none.
 - sermon: null.`,
   sermon: `This recording is a sermon or a talk given at church.
+- Recordings are often made from the congregation, so the transcript can carry remarks from people sitting
+nearby: comments to a neighbour, a child being hushed, someone reading a notice. These are not part of the
+sermon. Leave them out of every field. Words spoken into the building's sound system, such as a reader, a
+song leader or someone making an announcement from the front, are part of the service and may be used.
 - title: the sermon's title if the speaker states it ("today's message is called ..."), in the speaker's words. Otherwise a short descriptive title.
 - summary: three to five sentences on the central message and how the speaker develops it.
 - key_points: the takeaways someone who missed the service would most need, at most ten.

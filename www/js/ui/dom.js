@@ -175,8 +175,8 @@ export function choiceGroup({ legend, name, options, value, onchange, layout = '
 }
 
 /** An on/off switch with its label and hint. */
-export function toggle(label, checked, onchange, hint = '') {
-  const input = h('input', { type: 'checkbox', class: 'switch-input', role: 'switch', checked, onchange: () => onchange(input.checked) });
+export function toggle(label, checked, onchange, hint = '', attrs = {}) {
+  const input = h('input', { type: 'checkbox', class: 'switch-input', role: 'switch', checked, onchange: () => onchange(input.checked), ...attrs });
   return h('label', { class: 'switch' }, input, h('span', { class: 'switch-track', 'aria-hidden': 'true' }),
     h('span', { class: 'switch-text' }, h('span', { class: 'switch-label', text: label }), hint ? h('span', { class: 'hint', text: hint }) : null));
 }

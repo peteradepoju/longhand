@@ -15,6 +15,7 @@ export const DEFAULTS = {
   customBaseUrl: '',           // for provider 'custom' (OpenAI-compatible endpoint)
   deviceModel: 'auto',         // 'auto' | 'moonshine-tiny' | 'moonshine-base' | 'whisper-base.en'
   glossary: '',                // names and unusual words, comma separated, to help recognition
+  mainVoiceOnly: false,        // sermons: keep only the main voice in the notes (needs a service that labels speakers)
   // notes (LLM structuring)
   notesBackend: 'auto',        // 'auto' | 'anthropic' | 'gemini' | 'openai' | 'groq' | 'custom' | 'basic'
   notesModel: '',              // '' = backend default

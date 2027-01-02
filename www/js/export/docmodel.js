@@ -147,7 +147,9 @@ function transcriptBlocks(paragraphs, notes, gaps, timestamps) {
     while (pending.length && pending[0].at <= p.startWall) blocks.push({ type: 'gap', text: gapText(pending.shift()) });
     const title = topicAt.get(p.id);
     if (title) blocks.push({ type: 'h3', text: title });
-    blocks.push({ type: 'p', text: clean(p.text), time: timestamps ? clock(p.startWall) : '', speaker: p.speaker || null });
+    // `aside` marks a voice that is not the one doing most of the talking. It is carried through so the
+    // transcript on screen can show it quietly; the transcript itself always keeps every word.
+    blocks.push({ type: 'p', text: clean(p.text), time: timestamps ? clock(p.startWall) : '', speaker: p.speaker || null, aside: !!p.aside });
   }
   for (const g of pending) blocks.push({ type: 'gap', text: gapText(g) });
   return blocks;

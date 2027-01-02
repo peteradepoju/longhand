@@ -88,7 +88,11 @@ TranscriptPart = {               // one per segment, written as soon as that seg
   items: [{ startWall, endWall, text, speaker /* string or null */ }],   // in time order; empty array for a silent segment
 }
 
-Paragraph = { id /* 'P0001' */, startWall, endWall, text, speaker /* or null */ }   // derived, never stored
+Paragraph = { id /* 'P0001' */, startWall, endWall, text, speaker /* or null */, aside /* bool */ }  // derived, never stored
+// aside: a labelled voice that is not the one speaking longest in that part of the recording. Worked out per
+// part, because the services that label voices number them afresh in every upload. Always false when the part
+// has one voice or none, so a provider without speaker labels never marks anything. Ids are assigned before
+// asides are considered, so turning the setting below on or off never moves a paragraph id.
 
 StructuredNotes = {
   generated_by: 'ai'|'basic', backend, model, kind: 'meeting'|'sermon'|'other',
@@ -173,6 +177,7 @@ export async function transcribeRecording(recId, { engine, provider, model, redo
       // bus 'transcript-changed'. onProgress({ phase: 'model'|'transcribing', done, total, message, fraction })
 export async function getParagraphs(recId)        // Paragraph[] built deterministically from the stored parts
 export function buildParagraphs(parts)            // pure function, exported for tests: merges items into paragraphs
+                                                  // and marks each one's `aside` (see Paragraph above)
                                                   // (new paragraph on a pause over 2 s, a speaker change, or after ~90 words
                                                   // at a sentence end); ids 'P0001'...
 export function wallAt(segmentMeta, tSeconds)
@@ -241,6 +246,17 @@ export async function generateNotes(recId, { kind, backend, model, onProgress, s
       // Returns StructuredNotes. With backend 'basic' (or no key) it returns basicNotes().
 export async function basicNotes(recId, kind)      // deterministic, no AI: see below
 export function findScriptureRefs(text)            // pure: [{ ref, index }] e.g. "Hebrews chapter six verse nineteen" -> "Hebrews 6:19"
+```
+
+Both entry points drop paragraphs marked `aside` when `kind` is `'sermon'` and `settings.mainVoiceOnly` is on.
+That is for a sermon recorded from the congregation, where the people nearby are on the recording too: their
+remarks must not become main points. If every paragraph is an aside the whole transcript is used instead, since
+empty notes are worse than notes with an aside in them. Nothing else filters: the transcript keeps every word,
+the export keeps every word, and the screen shows asides in grey rather than hiding them. The sermon prompt
+separately tells the AI that nearby remarks are not part of the sermon, while words spoken into the building's
+sound system are.
+
+```js
 export async function testNotesKey(backend)
 ```
 
@@ -270,7 +286,7 @@ export async function testNotesKey(backend)
 
 ```js
 export async function buildDocModel(recId, { includeNotes = true, includeTranscript = true, timestamps } = {})
-   // DocModel = { title, meta: [string], blocks: [ {type:'h1'|'h2'|'h3', text} | {type:'p', text, time /* string or '' */, speaker}
+   // DocModel = { title, meta: [string], blocks: [ {type:'h1'|'h2'|'h3', text} | {type:'p', text, time /* string or '' */, speaker, aside}
    //            | {type:'ul'|'ol', items:[string]} | {type:'gap', text} ] }
    // Order: title, meta line (date, duration, kind), Summary, then for meetings: Key points, Decisions, Action items;
    // for sermons: Scripture references, Main points, Notable quotes; then "Transcript" with a topic heading (h3)

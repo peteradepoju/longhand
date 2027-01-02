@@ -39,7 +39,8 @@ function blockEl(b, onTime) {
       const time = b.time && onTime && b.startWall
         ? h('button', { type: 'button', class: 'para-time', 'aria-label': `Play from ${b.time}`, onclick: () => onTime(b.startWall), text: b.time })
         : b.time ? h('span', { class: 'para-time', text: b.time }) : null;
-      return h('p', { class: time ? 'para' : 'doc-p' }, time,
+      const base = time ? 'para' : 'doc-p';
+      return h('p', { class: b.aside ? `${base} aside` : base }, time,
         h('span', { class: 'para-text' }, b.speaker ? h('strong', { class: 'speaker', text: `${b.speaker}: ` }) : null, b.text));
     }
   }
