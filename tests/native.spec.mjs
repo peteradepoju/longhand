@@ -6,7 +6,10 @@
 // What is faked: the phone. globalThis.Capacitor and its RecorderBridge plugin are a stand-in written in this
 // file, and the "files on the phone" are served by Playwright request interception. So this proves the web side
 // of the bridge, NOT the Swift or Kotlin. Those are only checked structurally at the end (the files exist, hold
-// the expected pieces and their brackets balance); they have never been compiled. The first CI run does that.
+// the expected pieces and their brackets balance). CI compiles them on every push; nothing here does.
+// Two pieces of them are checked properly, because they were written without a phone to try them on and a
+// small mistake in either would be expensive: see silenceCheck and adtsCheck below.
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -719,6 +722,21 @@ function structural() {
   check('settings: phones can choose when silences are skipped, and are not offered the screen-on toggle',
     /\n    field\('Skip long silences'/.test(settingsView) && settingsView.includes("native ? null : toggle('Keep the screen on"),
     'settings-view.js still gates the silence setting on native, or no longer gates the screen-on toggle');
+
+  // "npx cap add" fills both projects with Capacitor's own logo as a placeholder. Shipping that is an easy
+  // mistake to make and an embarrassing one to ship, and "npx cap sync" can put it back, so it is checked.
+  // The two hashes are Capacitor 8.7.2's placeholder files, taken from its own templates.
+  const iconsToCheck = [
+    ['android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png', 'a3285eeaedda8201f04e7737b9df8421'],
+    ['ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png', '0ac741c9e1701ee14dd05ea131f7cfd8'],
+  ];
+  const placeholders = iconsToCheck.filter(([rel, md5]) =>
+    existsSync(join(root, rel)) && createHash('md5').update(readFileSync(join(root, rel))).digest('hex') === md5);
+  check('icons: the phone apps carry Longhand\'s own mark, not the Capacitor placeholder',
+    placeholders.length === 0, placeholders.map(([rel]) => rel).join(', ') + ' (run: npm run icons)');
+  const background = read('android/app/src/main/res/values/ic_launcher_background.xml');
+  check('icons: the Android icon sits on the mark\'s own cream, not on white',
+    background.toLowerCase().includes('#f6f3ee'), background.trim());
 
   const manifest = read('plugins/recorder-bridge/android/src/main/AndroidManifest.xml');
   missing = has(manifest, ['android.permission.RECORD_AUDIO', 'android.permission.FOREGROUND_SERVICE"', 'android.permission.FOREGROUND_SERVICE_MICROPHONE', 'android.permission.POST_NOTIFICATIONS', 'android.permission.WAKE_LOCK',

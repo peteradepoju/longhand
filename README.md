@@ -51,6 +51,8 @@ Then open http://localhost:8080/ in Chrome or Edge.
 - `npm run vendor` copies the browser-ready parts of those libraries into `www/vendor`, so the app never
   loads code from another site.
 - `npm run serve` starts a small local web server for the `www` folder. `npm run serve 9000` uses another port.
+- `npm run icons` redraws the iPhone and Android app icons from `www/icons/icon.svg`. Only needed after
+  changing the mark, and the result is committed.
 
 ## Put it online
 

@@ -263,6 +263,16 @@ screen off, Play asks you to declare its "microphone foreground service" and exp
 must also run a closed test with a small group of testers for two weeks before the app can be public. Google's
 internal and closed testing tracks work much like TestFlight: you invite people by email or by a link.
 
+## The app's icon
+
+Both phone projects started with Capacitor's own logo as a placeholder, which is what shipped in the first test
+build. They now carry Longhand's mark, drawn from `www/icons/icon.svg` by `npm run icons`. If you change the
+mark, run that command and commit what it writes; a check in the test suite fails if the placeholder ever comes
+back, which `npx cap sync` can do.
+
+Android shows the mark on its own cream background and crops it to whatever shape the phone maker prefers, so
+the mark is drawn small enough to survive a circle. iPhone uses one square image and rounds it itself.
+
 ## When something goes wrong
 
 - **The iOS or Android compile check is red.** Open the run and look for the first line marked `error:`. This

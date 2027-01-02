@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "vendor": "node scripts/vendor.mjs",
+    "icons": "node scripts/app-icons.mjs",
     "serve": "node scripts/serve.mjs",
     "test": "node tests/run.mjs"
   },
@@ -22,5 +23,8 @@
     "mediabunny": "1.66.8",
     "pdfmake": "0.3.16",
     "recorder-bridge": "file:plugins/recorder-bridge"
+  },
+  "devDependencies": {
+    "sharp": "0.35.6"
   }
 }
